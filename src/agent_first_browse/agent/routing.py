@@ -70,6 +70,22 @@ def route_to_worker(state: dict[str, Any]) -> str:
     error_count = state.get("error_count", 0)
     proposed = state.get("proposed_action")
 
+    liveness = state.get("survey_liveness") or {}
+    if hasattr(liveness, "model_dump"):
+        liveness = liveness.model_dump(mode="json")
+    run_liveness = state.get("survey_run_liveness") or {}
+    if hasattr(run_liveness, "model_dump"):
+        run_liveness = run_liveness.model_dump(mode="json")
+    if state.get("continuous_survey_mode") and run_liveness.get("exhausted"):
+        logger.error("SURVEY_RUN_LIVENESS_EXHAUSTED reason=%s", run_liveness.get("exhaustion_reason"))
+        return "finalize"
+    if state.get("continuous_survey_mode") and liveness.get("exhausted"):
+        logger.warning(
+            "SURVEY_ATTEMPT_EXHAUSTED reason=%s -> survey_fallback",
+            liveness.get("exhaustion_reason"),
+        )
+        return "survey_fallback"
+
     # ── Terminal conditions ──
     if step_number >= max_steps and not state.get("continuous_survey_mode"):
         logger.info("🔀 Router → finalize (budget exhausted: %d/%d)", step_number, max_steps)
@@ -204,6 +220,18 @@ def verdict_router(state: dict[str, Any]) -> str:
     """
     verdict = state.get("overwatch_verdict", "pass")
     retry_count = state.get("retry_count", 0)
+    liveness = state.get("survey_liveness") or {}
+    if hasattr(liveness, "model_dump"):
+        liveness = liveness.model_dump(mode="json")
+    run_liveness = state.get("survey_run_liveness") or {}
+    if hasattr(run_liveness, "model_dump"):
+        run_liveness = run_liveness.model_dump(mode="json")
+    if state.get("continuous_survey_mode") and run_liveness.get("exhausted"):
+        return "finalize"
+    if state.get("continuous_survey_mode") and liveness.get("exhausted"):
+        if (state.get("proposed_action") or {}).get("liveness_fallback") and verdict == "pass":
+            return "commit"
+        return "survey_fallback"
 
     if verdict == "pass":
         return "commit"

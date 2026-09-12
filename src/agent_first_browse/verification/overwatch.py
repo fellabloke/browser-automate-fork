@@ -185,6 +185,71 @@ async def overwatch_node(state: dict[str, Any], page, critic, action_verifier=No
             ),
         }
 
+    # Liveness safety is independent of ordinary action safety. A model cannot
+    # revive an exhausted/abandoned attempt or execute a proposal grounded in a
+    # prior attempt/logical state. The one exception is the controller-authored
+    # safe provider return, which still passes every normal Overwatch gate.
+    liveness = state.get("survey_liveness") or {}
+    if hasattr(liveness, "model_dump"):
+        liveness = liveness.model_dump(mode="json")
+    if state.get("continuous_survey_mode") and liveness:
+        run_liveness = state.get("survey_run_liveness") or {}
+        if hasattr(run_liveness, "model_dump"):
+            run_liveness = run_liveness.model_dump(mode="json")
+        if run_liveness.get("exhausted"):
+            return {
+                "overwatch_verdict": "retry",
+                "proposed_action": None,
+                "action_outcome": "SURVEY_RUN_LIVENESS_EXHAUSTED",
+            }
+        current_attempt = str(
+            liveness.get("survey_attempt_id") or state.get("survey_attempt_id") or ""
+        )
+        proposal_attempt = str(proposed.get("survey_attempt_id") or "")
+        current_logical = str(liveness.get("logical_state_id") or "")
+        proposal_logical = str(proposed.get("logical_state_id") or "")
+        current_snapshot = str(
+            liveness.get("snapshot_revision") or state.get("snapshot_revision") or ""
+        )
+        proposal_snapshot = str(proposed.get("snapshot_revision") or "")
+        is_fallback = bool(
+            str(proposed.get("verb") or "") == "abandon_survey"
+            and proposed.get("liveness_fallback")
+        )
+        if current_attempt and proposal_attempt != current_attempt:
+            return {
+                "overwatch_verdict": "retry",
+                "proposed_action": None,
+                "action_outcome": "STALE_SURVEY_ATTEMPT",
+                "correction_context": "Proposal belongs to a prior survey attempt; re-perceive.",
+            }
+        if current_logical and proposal_logical != current_logical:
+            return {
+                "overwatch_verdict": "retry",
+                "proposed_action": None,
+                "action_outcome": "STALE_LOGICAL_STATE",
+                "correction_context": "Proposal belongs to a stale logical survey state; re-perceive.",
+            }
+        if current_snapshot and proposal_snapshot != current_snapshot:
+            return {
+                "overwatch_verdict": "retry",
+                "proposed_action": None,
+                "action_outcome": "STALE_SNAPSHOT_REVISION",
+                "correction_context": "Proposal belongs to a stale browser snapshot; re-perceive.",
+            }
+        if liveness.get("abandoned") and not is_fallback:
+            return {
+                "overwatch_verdict": "retry",
+                "proposed_action": None,
+                "action_outcome": "SURVEY_ATTEMPT_ABANDONED",
+            }
+        if liveness.get("exhausted") and not is_fallback:
+            return {
+                "overwatch_verdict": "retry",
+                "proposed_action": None,
+                "action_outcome": "SURVEY_ATTEMPT_EXHAUSTED",
+            }
+
     try:
         from agent_first_browse.survey.context import survey_ineffective_action_violation
         ineffective_violation = survey_ineffective_action_violation(state, proposed)
@@ -474,6 +539,7 @@ async def overwatch_node(state: dict[str, Any], page, critic, action_verifier=No
     # Execute the action via MCP tools
     execution_started_at = time.monotonic()
     action_outcome = await _execute_action(proposed, page)
+    event_liveness = liveness if isinstance(liveness, dict) else {}
     logger.info("SURVEY_EXECUTION_EVENT %s", json.dumps({
         "event": "survey_action_execution",
         "run_id": state.get("run_id", ""),
@@ -487,6 +553,19 @@ async def overwatch_node(state: dict[str, Any], page, critic, action_verifier=No
         "gate_verdict": "allow",
         "rollback_reason": "",
         "rollback_tactic": "",
+        "logical_state_id": event_liveness.get("logical_state_id", ""),
+        "no_progress_cycles": event_liveness.get("no_progress_cycles", 0),
+        "same_state_cycles": event_liveness.get("same_state_cycles", 0),
+        "text_calls_since_progress": event_liveness.get("text_calls_since_progress", 0),
+        "correction_calls_since_progress": event_liveness.get(
+            "correction_calls_since_progress", 0
+        ),
+        "vision_calls_since_progress": event_liveness.get("vision_calls_since_progress", 0),
+        "total_model_calls_since_progress": event_liveness.get(
+            "total_model_calls_since_progress", 0
+        ),
+        "recoveries_since_progress": event_liveness.get("recovery_attempts_since_progress", 0),
+        "rollbacks_since_progress": event_liveness.get("rollbacks_since_progress", 0),
     }, separators=(",", ":")))
     if applied_site_quirk:
         action_outcome += f"; SITE QUIRK APPLIED ({applied_site_quirk})"
@@ -653,7 +732,7 @@ async def overwatch_node(state: dict[str, Any], page, critic, action_verifier=No
                 critic_success=verdict.success,
             )
             # Deterministic-first: spend a cheap LLM call ONLY on ambiguous deltas.
-            if (rv.status == UNCLEAR and reality_llm_enabled()
+            if (rv.status == UNCLEAR and not state.get("continuous_survey_mode") and reality_llm_enabled()
                     and _JUDGE_CHAIN and _JUDGE_INVOKE_FN):
                 rv = await reconcile_with_llm(
                     _JUDGE_INVOKE_FN, _JUDGE_CHAIN, _JUDGE_BREAKER, _JUDGE_HEALTH,
@@ -1423,7 +1502,7 @@ async def _execute_action(proposed: dict, page) -> str:
                 )
             )
             replay_safe_navigation = bool(
-                answer_basis == "page_navigation"
+                answer_basis in {"page_navigation", "reward_per_minute"}
                 and not any(
                     token in target_name
                     for token in (

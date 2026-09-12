@@ -371,8 +371,103 @@ async def planner_node(state: BrainState) -> dict:
 #  NODE: Perceive — DOM extraction + page FSM update
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _survey_provider_authentication_updates(
+    state: BrainState,
+    *,
+    current_url: str,
+    has_login_form: bool,
+) -> dict[str, Any]:
+    """Rotate or stop when a provider requires credentials unavailable to the agent."""
+    if not state.continuous_survey_mode or not has_login_form:
+        return {}
+
+    from urllib.parse import urlsplit
+    from agent_first_browse.survey.context import canonical_survey_url
+    from agent_first_browse.survey.liveness import ExhaustionReason
+
+    def provider_host(url: str) -> str:
+        return (urlsplit(str(url or "")).hostname or "").lower().removeprefix("www.")
+
+    blocked_provider = provider_host(state.survey_home_url or current_url)
+    if not blocked_provider or provider_host(current_url) != blocked_provider:
+        return {}
+
+    providers = list(state.survey_provider_urls or [])
+    current_index = min(
+        max(0, int(state.survey_provider_index or 0)),
+        max(0, len(providers) - 1),
+    )
+    alternatives = [
+        providers[(current_index + offset) % len(providers)]
+        for offset in range(1, len(providers) + 1)
+        if provider_host(providers[(current_index + offset) % len(providers)])
+        != blocked_provider
+    ]
+    run_liveness = state.survey_run_liveness.model_copy(deep=True)
+    if alternatives:
+        outcome = "ROTATE_PROVIDER"
+        updates = {
+            "survey_provider_rotate_required": True,
+            "survey_abandon_required": True,
+            "survey_boundary_reason": "provider_rotated:authentication_required",
+            "survey_boundary_target_url": alternatives[0],
+            "survey_run_liveness": run_liveness,
+        }
+    else:
+        run_liveness.exhausted = True
+        run_liveness.exhaustion_reason = ExhaustionReason.PROVIDER_AUTHENTICATION_REQUIRED
+        outcome = "TERMINATE_AUTHENTICATION_REQUIRED"
+        updates = {
+            "next_node": "finalize",
+            "survey_abandon_required": False,
+            "survey_run_liveness": run_liveness,
+            "done_evidence": (
+                f"Provider authentication is required for {blocked_provider}; "
+                "open the persistent browser profile with `agent-browse login`, "
+                "sign in, then rerun the survey task."
+            ),
+        }
+
+    auth_logger = logger.warning if alternatives else logger.error
+    auth_logger(
+        "SURVEY_PROVIDER_AUTH_EVENT %s",
+        json.dumps({
+            "event": "survey_provider_authentication_required",
+            "run_id": state.run_id,
+            "survey_attempt_id": state.survey_attempt_id,
+            "provider": blocked_provider,
+            "route": canonical_survey_url(current_url),
+            "configured_provider_count": len(providers),
+            "outcome": outcome,
+            "next_provider": provider_host(alternatives[0]) if alternatives else "",
+        }, separators=(",", ":")),
+    )
+    return updates
+
+
 async def perceive_node(state: BrainState) -> dict:
     """Extract DOM, detect login state, update page FSM."""
+    if state.continuous_survey_mode:
+        from agent_first_browse.survey.liveness import SurveyLivenessController
+
+        liveness_controller = SurveyLivenessController()
+        checked_run = liveness_controller.check_run(
+            state.survey_run_liveness, now=time.time()
+        )
+        if checked_run.exhausted:
+            return {
+                "next_node": "finalize",
+                "survey_run_liveness": checked_run,
+            }
+        checked = liveness_controller.check_attempt(state.survey_liveness, now=time.time())
+        if state.survey_liveness.survey_attempt_id and checked.exhausted:
+            return {
+                "next_node": "survey_fallback",
+                "survey_liveness": checked,
+                "survey_abandon_required": True,
+                "survey_boundary_reason": f"SURVEY_ATTEMPT_EXHAUSTED:{checked.exhaustion_reason.value}",
+                "survey_boundary_target_url": state.survey_home_url,
+            }
     recovery_url = state.survey_home_url if state.continuous_survey_mode else ""
     page = (
         await _sync_active_page(recovery_url)
@@ -839,6 +934,89 @@ async def perceive_node(state: BrainState) -> dict:
         boundary_reason = ""
         boundary_target_url = ""
 
+    # One BrainState-owned liveness controller observes the stable logical
+    # survey identity. Only the verified transition/completion booleans above
+    # may reset its counters; raw DOM churn and selector revisions cannot.
+    liveness_updates: dict[str, Any] = {}
+    if state.continuous_survey_mode:
+        try:
+            from urllib.parse import urlsplit
+            from agent_first_browse.survey.liveness import (
+                SurveyLivenessController,
+                logical_survey_state_id,
+            )
+
+            controller = SurveyLivenessController()
+            run_liveness = state.survey_run_liveness.model_copy(deep=True)
+            if not run_liveness.run_id:
+                run_liveness.run_id = state.run_id
+            observed_at = time.time()
+            if run_liveness.started_at <= 0:
+                run_liveness.started_at = observed_at
+            if run_liveness.last_completion_at <= 0:
+                run_liveness.last_completion_at = observed_at
+            run_liveness = controller.check_run(run_liveness, now=observed_at)
+            liveness = state.survey_liveness
+            provider = liveness.provider or (
+                urlsplit(survey_home_url or configured_provider_home or current_url).hostname or ""
+            )
+            if (
+                not run_liveness.exhausted
+                and (
+                    not liveness.survey_attempt_id
+                    or (liveness.abandoned and liveness.provider_boundary_verified)
+                )
+            ):
+                liveness, run_liveness = controller.start_attempt(
+                    run_liveness,
+                    provider=provider,
+                    offer_fingerprint="",
+                    now=observed_at,
+                )
+            logical_state = logical_survey_state_id(
+                provider=provider,
+                survey_attempt_id=liveness.survey_attempt_id,
+                current_url=current_url,
+                page_fingerprint=survey_fingerprint,
+                selector_map=selector_map,
+            )
+            verified_progress = bool(survey_page_advanced or completion)
+            liveness = controller.observe_state(
+                liveness,
+                logical_state,
+                verified_progress=verified_progress,
+                now=observed_at,
+                step=state.step_number,
+                snapshot_revision=snapshot_revision,
+            )
+            if completion:
+                liveness, run_liveness = controller.complete_attempt(
+                    liveness, run_liveness, now=observed_at
+                )
+            if liveness.exhausted and not run_liveness.exhausted:
+                abandon_required = True
+                boundary_reason = f"SURVEY_ATTEMPT_EXHAUSTED:{liveness.exhaustion_reason.value}"
+                boundary_target_url = survey_home_url or configured_provider_home
+                logger.warning(
+                    "SURVEY_ATTEMPT_EXHAUSTED %s",
+                    json.dumps(controller.diagnostic(liveness, run_liveness), separators=(",", ":")),
+                )
+            liveness_updates = {
+                "survey_attempt_id": liveness.survey_attempt_id,
+                "survey_liveness": liveness,
+                "survey_run_liveness": run_liveness,
+                "survey_failed_offers": [
+                    item.offer_fingerprint for item in run_liveness.failed_offers
+                ],
+            }
+        except Exception as exc:
+            logger.error("Survey liveness observation failed closed: %s", exc)
+            run_liveness = state.survey_run_liveness.model_copy(deep=True)
+            run_liveness.exhausted = True
+            from agent_first_browse.survey.liveness import ExhaustionReason
+            run_liveness.exhaustion_reason = ExhaustionReason.RUN_LIVENESS_EXHAUSTED
+            liveness_updates = {"survey_run_liveness": run_liveness}
+
     # Audio/video animal challenges get one bounded media-analysis call. A first
     # inaccessible capture asks the worker to click Play; the next perception
     # retries once, then makes a constrained non-'none' guess if still unavailable.
@@ -860,23 +1038,49 @@ async def perceive_node(state: BrainState) -> dict:
                 survey_audio_attempts = 0
             terminal = survey_audio_analysis.get("status") in {"identified", "guessed"}
             if not terminal and survey_audio_attempts < 2:
-                survey_audio_analysis = await analyze_audio_challenge(
-                    page,
-                    url=current_url,
-                    page_text=page_text,
-                    selector_map=selector_map,
-                    audio_chain=_AUDIO_CHAIN,
-                    invoke_fn=_INVOKE_FN,
-                    health_tracker=_HEALTH_TRACKER,
-                    allow_guess_without_capture=(survey_audio_attempts >= 1),
-                )
-                survey_audio_attempts += 1
-                if survey_audio_analysis:
-                    logger.info(
-                        "🔊 Survey audio attempt %d → %s",
-                        survey_audio_attempts,
-                        survey_audio_analysis.get("status", "unknown"),
+                can_analyze = True
+                if state.continuous_survey_mode:
+                    from agent_first_browse.survey.liveness import SurveyLivenessController
+
+                    audio_controller = SurveyLivenessController()
+                    audio_liveness = liveness_updates.get("survey_liveness", state.survey_liveness)
+                    audio_run_liveness = liveness_updates.get(
+                        "survey_run_liveness", state.survey_run_liveness
                     )
+                    audio_liveness, audio_run_liveness = audio_controller.record_model_call(
+                        audio_liveness, audio_run_liveness, kind="vision", now=time.time()
+                    )
+                    liveness_updates.update({
+                        "survey_liveness": audio_liveness,
+                        "survey_run_liveness": audio_run_liveness,
+                    })
+                    can_analyze = not (
+                        audio_liveness.exhausted or audio_run_liveness.exhausted
+                    )
+                    if not can_analyze:
+                        abandon_required = True
+                        boundary_reason = (
+                            f"SURVEY_ATTEMPT_EXHAUSTED:{audio_liveness.exhaustion_reason.value}"
+                        )
+                        boundary_target_url = survey_home_url or configured_provider_home
+                if can_analyze:
+                    survey_audio_analysis = await analyze_audio_challenge(
+                        page,
+                        url=current_url,
+                        page_text=page_text,
+                        selector_map=selector_map,
+                        audio_chain=_AUDIO_CHAIN,
+                        invoke_fn=_INVOKE_FN,
+                        health_tracker=_HEALTH_TRACKER,
+                        allow_guess_without_capture=(survey_audio_attempts >= 1),
+                    )
+                    survey_audio_attempts += 1
+                    if survey_audio_analysis:
+                        logger.info(
+                            "🔊 Survey audio attempt %d → %s",
+                            survey_audio_attempts,
+                            survey_audio_analysis.get("status", "unknown"),
+                        )
     except Exception as exc:  # noqa: BLE001 - audio support must never stop perception
         logger.warning("Survey audio analysis skipped (non-fatal): %s", str(exc)[:140])
 
@@ -885,6 +1089,23 @@ async def perceive_node(state: BrainState) -> dict:
     login_detected = login_result.get("logged_in", False)
     if login_detected:
         logger.info("🔑 Login detected: profile=True")
+    auth_state = state.model_copy(update={
+        "survey_run_liveness": liveness_updates.get(
+            "survey_run_liveness", state.survey_run_liveness
+        ),
+    })
+    auth_updates = _survey_provider_authentication_updates(
+        auth_state,
+        current_url=current_url,
+        has_login_form=bool(login_result.get("has_login_form") and not login_detected),
+    )
+    if auth_updates:
+        liveness_updates["survey_run_liveness"] = auth_updates["survey_run_liveness"]
+        if auth_updates.get("survey_abandon_required"):
+            provider_rotate_required = True
+            abandon_required = True
+            boundary_reason = str(auth_updates.get("survey_boundary_reason") or "")
+            boundary_target_url = str(auth_updates.get("survey_boundary_target_url") or "")
 
     # URL streak tracking
     same_url_streak = state.same_url_streak
@@ -1030,6 +1251,8 @@ async def perceive_node(state: BrainState) -> dict:
         "facts_render": facts_render,
         "history_compressed": history_compressed,
         "survey_cycle_memory_render": survey_cycle_memory_render,
+        **liveness_updates,
+        **auth_updates,
     }
 
 
@@ -1039,20 +1262,85 @@ async def perceive_node(state: BrainState) -> dict:
 
 def router_node(state: BrainState) -> dict:
     """MoE router — classifies the next worker to invoke."""
+    if state.continuous_survey_mode:
+        from agent_first_browse.survey.liveness import SurveyLivenessController
+
+        controller = SurveyLivenessController()
+        run_liveness = controller.check_run(
+            state.survey_run_liveness, now=time.time()
+        )
+        if run_liveness.exhausted:
+            logger.error(
+                "SURVEY_RUN_LIVENESS_EXHAUSTED %s",
+                json.dumps(controller.diagnostic(state.survey_liveness, run_liveness), separators=(",", ":")),
+            )
+            return {"next_node": "finalize", "survey_run_liveness": run_liveness}
+        if state.survey_liveness.exhausted:
+            return {"next_node": "survey_fallback", "survey_run_liveness": run_liveness}
+        if state.survey_liveness.survey_attempt_id:
+            liveness = controller.begin_cycle(
+                state.survey_liveness, kind="decision", now=time.time()
+            )
+            if liveness.exhausted:
+                logger.warning(
+                    "SURVEY_ATTEMPT_EXHAUSTED %s",
+                    json.dumps(controller.diagnostic(liveness, run_liveness), separators=(",", ":")),
+                )
+                return {
+                    "next_node": "survey_fallback",
+                    "survey_liveness": liveness,
+                    "survey_run_liveness": run_liveness,
+                    "survey_abandon_required": True,
+                    "survey_boundary_reason": (
+                        f"SURVEY_ATTEMPT_EXHAUSTED:{liveness.exhaustion_reason.value}"
+                    ),
+                    "survey_boundary_target_url": state.survey_home_url,
+                }
+            liveness_update = {
+                "survey_liveness": liveness,
+                "survey_run_liveness": run_liveness,
+            }
+        else:
+            liveness_update = {"survey_run_liveness": run_liveness}
+    else:
+        liveness_update = {}
     # Check circuit breaker
     if _BREAKER and _BREAKER.tripped:
         logger.critical("🔌 CIRCUIT BREAKER: %s", _BREAKER.reason)
         if state.continuous_survey_mode:
-            return {"next_node": "recovery"}
+            return {"next_node": "recovery", **liveness_update}
         return {"next_node": "finalize"}
 
-    target = route_to_worker(state.model_dump())
-    return {"next_node": target}
+    routed_state = {**state.model_dump(), **liveness_update}
+    target = route_to_worker(routed_state)
+    return {"next_node": target, **liveness_update}
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  NODE: Workers (Navigator, Interactor, Extractor)
 # ═══════════════════════════════════════════════════════════════════════════════
+
+def _bind_proposal_to_liveness(state: BrainState, updates: dict[str, Any]) -> dict[str, Any]:
+    """Stamp the snapshot/attempt identity after every possible worker path."""
+    proposed = updates.get("proposed_action")
+    if not isinstance(proposed, dict):
+        return updates
+    liveness = updates.get("survey_liveness") or state.survey_liveness
+    if hasattr(liveness, "model_dump"):
+        liveness = liveness.model_dump(mode="json")
+    proposed = {
+        **proposed,
+        "snapshot_revision": str(proposed.get("snapshot_revision") or state.snapshot_revision),
+        "survey_attempt_id": str(
+            proposed.get("survey_attempt_id")
+            or liveness.get("survey_attempt_id")
+            or state.survey_attempt_id
+        ),
+        "logical_state_id": str(
+            proposed.get("logical_state_id") or liveness.get("logical_state_id") or ""
+        ),
+    }
+    return {**updates, "proposed_action": proposed}
 
 async def navigator_worker(state: BrainState) -> dict:
     """Navigation specialist — goto, scroll, wait."""
@@ -1063,12 +1351,13 @@ async def navigator_worker(state: BrainState) -> dict:
         facts_context=state.render_facts(),
         skill_context=state.skill_context,
     )
-    return await invoke_worker(
+    updates = await invoke_worker(
         state.model_dump(), prompt,
         _WORKER_CHAIN or _FAILOVER_CHAIN, _BREAKER, _HEALTH_TRACKER, _INVOKE_FN,
         vision_chain=_VISION_CHAIN,
         dreamer=_DREAMER,
     )
+    return _bind_proposal_to_liveness(state, updates)
 
 
 async def interactor_worker(state: BrainState) -> dict:
@@ -1080,12 +1369,13 @@ async def interactor_worker(state: BrainState) -> dict:
         facts_context=state.render_facts(),
         skill_context=state.skill_context,
     )
-    return await invoke_worker(
+    updates = await invoke_worker(
         state.model_dump(), prompt,
         _WORKER_CHAIN or _FAILOVER_CHAIN, _BREAKER, _HEALTH_TRACKER, _INVOKE_FN,
         vision_chain=_VISION_CHAIN,
         dreamer=_DREAMER,
     )
+    return _bind_proposal_to_liveness(state, updates)
 
 
 async def extractor_worker(state: BrainState) -> dict:
@@ -1097,12 +1387,58 @@ async def extractor_worker(state: BrainState) -> dict:
         facts_context=state.render_facts(),
         skill_context=state.skill_context,
     )
-    return await invoke_worker(
+    updates = await invoke_worker(
         state.model_dump(), prompt,
         _WORKER_CHAIN or _FAILOVER_CHAIN, _BREAKER, _HEALTH_TRACKER, _INVOKE_FN,
         vision_chain=_VISION_CHAIN,
         dreamer=_DREAMER,
     )
+    return _bind_proposal_to_liveness(state, updates)
+
+
+async def survey_fallback_worker(state: BrainState) -> dict:
+    """Propose the sole permitted action after attempt liveness exhaustion."""
+    liveness = state.survey_liveness
+    target = str(state.survey_home_url or state.survey_boundary_target_url or "")
+    if not target:
+        from agent_first_browse.survey.liveness import ExhaustionReason
+
+        run_liveness = state.survey_run_liveness.model_copy(deep=True)
+        run_liveness.exhausted = True
+        run_liveness.exhaustion_reason = ExhaustionReason.RUN_LIVENESS_EXHAUSTED
+        logger.error("SURVEY_ATTEMPT_EXHAUSTED but no trusted provider boundary is known")
+        return {
+            "next_node": "finalize",
+            "proposed_action": None,
+            "correction_context": "No trusted provider boundary is available.",
+            "survey_run_liveness": run_liveness,
+        }
+    reason = (
+        liveness.exhaustion_reason.value
+        if liveness.exhaustion_reason else "HARD_LIVENESS_BREAKER"
+    )
+    return {
+        "proposed_action": {
+            "verb": "abandon_survey",
+            "element_id": None,
+            "target_name": "survey provider dashboard",
+            "url": target,
+            "rationale": "The authoritative survey liveness budget is exhausted.",
+            "reasoning": "Close the failed survey and restore the trusted provider boundary.",
+            "expected_change": "Fresh provider dashboard evidence is visible.",
+            "risk_level": "REVERSIBLE",
+            "reversible": True,
+            "answer_basis": "page_navigation",
+            "survey_boundary_reason": f"SURVEY_ATTEMPT_EXHAUSTED:{reason}",
+            "survey_attempt_id": liveness.survey_attempt_id or state.survey_attempt_id,
+            "logical_state_id": liveness.logical_state_id,
+            "snapshot_revision": state.snapshot_revision,
+            "liveness_fallback": True,
+        },
+        "survey_abandon_required": True,
+        "survey_boundary_reason": f"SURVEY_ATTEMPT_EXHAUSTED:{reason}",
+        "survey_boundary_target_url": target,
+    }
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1112,7 +1448,8 @@ async def extractor_worker(state: BrainState) -> dict:
 async def overwatch_wrapper(state: BrainState) -> dict:
     """Wrap the Overwatch verifier subgraph into a LangGraph node."""
     from agent_first_browse.verification.overwatch import overwatch_node
-    return await overwatch_node(state.model_dump(), _PAGE, _CRITIC)
+    updates = await overwatch_node(state.model_dump(), _PAGE, _CRITIC)
+    return _apply_overwatch_liveness(state, updates)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1122,7 +1459,104 @@ async def overwatch_wrapper(state: BrainState) -> dict:
 async def done_check_node(state: BrainState) -> dict:
     """Special Overwatch path for 'done' actions."""
     from agent_first_browse.verification.overwatch import overwatch_node
-    return await overwatch_node(state.model_dump(), _PAGE, _CRITIC)
+    updates = await overwatch_node(state.model_dump(), _PAGE, _CRITIC)
+    return _apply_overwatch_liveness(state, updates)
+
+
+def _apply_overwatch_liveness(
+    state: BrainState, updates: dict[str, Any], *, now: float | None = None
+) -> dict[str, Any]:
+    """Record every held/failed/verified outcome in the authoritative state."""
+    if not state.continuous_survey_mode or not state.survey_liveness.survey_attempt_id:
+        return updates
+    from agent_first_browse.survey.context import canonical_survey_url
+    from agent_first_browse.survey.liveness import (
+        ExhaustionReason,
+        SurveyLivenessController,
+    )
+
+    observed_at = time.time() if now is None else float(now)
+    controller = SurveyLivenessController()
+    liveness = state.survey_liveness
+    run_liveness = state.survey_run_liveness
+    proposed = state.proposed_action or {}
+    outcome = str(updates.get("action_outcome") or updates.get("overwatch_verdict") or "UNKNOWN")
+    held_identity = str(proposed.get("held_action_identity") or "")
+    action = str(proposed.get("verb") or "")
+    element_id = str(proposed.get("element_id") or "")
+    if proposed.get("survey_gate_hold") and held_identity:
+        held_parts = held_identity.rsplit("|", 2)
+        if len(held_parts) == 3:
+            _snapshot, action, element_id = held_parts
+        outcome = "SURVEY_GATE_HOLD"
+    latest_history = list(updates.get("history") or [])[-1:] or [{}]
+    verified_transition = bool(
+        latest_history[0].get("survey_transition_verified")
+        or latest_history[0].get("survey_completion_verified")
+    )
+    if not verified_transition:
+        liveness = controller.record_outcome(
+            liveness,
+            action=action,
+            element_id=element_id,
+            outcome=outcome,
+            snapshot_revision=state.snapshot_revision,
+            now=observed_at,
+        )
+    else:
+        liveness = controller.mark_verified_progress(
+            liveness, now=observed_at, step=state.step_number + 1
+        )
+        if latest_history[0].get("survey_completion_verified"):
+            liveness, run_liveness = controller.complete_attempt(
+                liveness, run_liveness, now=observed_at
+            )
+
+    if action == "abandon_survey":
+        target = str(proposed.get("url") or "")
+        observed_url = str(latest_history[0].get("url") or "")
+        boundary_verified = bool(
+            str(updates.get("action_outcome") or "").lstrip().startswith("→ OK")
+            and target
+            and observed_url
+            and canonical_survey_url(target) == canonical_survey_url(observed_url)
+        )
+        if boundary_verified or proposed.get("liveness_fallback"):
+            liveness, run_liveness = controller.abandon_attempt(
+                liveness, run_liveness, now=observed_at
+            )
+            liveness.provider_boundary_verified = boundary_verified
+        if proposed.get("liveness_fallback") and not boundary_verified:
+            run_liveness.exhausted = True
+            run_liveness.exhaustion_reason = ExhaustionReason.RUN_LIVENESS_EXHAUSTED
+            updates.update({
+                "overwatch_verdict": "escalate",
+                "action_outcome": "PROVIDER_BOUNDARY_NOT_VERIFIED",
+                "correction_context": "Trusted provider boundary could not be verified; terminating.",
+            })
+
+    if liveness.exhausted and not proposed.get("liveness_fallback"):
+        updates.update({
+            "survey_abandon_required": True,
+            "survey_boundary_reason": f"SURVEY_ATTEMPT_EXHAUSTED:{liveness.exhaustion_reason.value}",
+            "survey_boundary_target_url": state.survey_home_url,
+        })
+    updates["survey_liveness"] = liveness
+    updates["survey_run_liveness"] = run_liveness
+    updates["survey_failed_offers"] = [
+        item.offer_fingerprint for item in run_liveness.failed_offers
+    ]
+    event = {
+        **controller.diagnostic(liveness, run_liveness),
+        "step_id": state.step_number,
+        "action": action,
+        "element_id": element_id,
+        "outcome": outcome,
+        "next_survey_selected": False,
+    }
+    log_liveness = logger.warning if liveness.exhausted or run_liveness.exhausted else logger.info
+    log_liveness("SURVEY_LIVENESS_EVENT %s", json.dumps(event, separators=(",", ":")))
+    return updates
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1280,6 +1714,57 @@ async def commit_node(state: BrainState) -> dict:
                 )
             except (TypeError, ValueError):
                 updates["survey_offer_minutes"] = 0.0
+            from urllib.parse import urlsplit
+            from agent_first_browse.survey.liveness import (
+                SurveyLivenessController,
+                survey_offer_fingerprint,
+            )
+
+            provider = (
+                urlsplit(state.survey_home_url or state.current_url).hostname or ""
+            )
+            offer_identity = str(committed_action.get("target_name") or "")
+            try:
+                from agent_first_browse.survey.context import rank_survey_offers
+
+                committed_element_id = str(committed_action.get("element_id") or "")
+                grounded_offer = next(
+                    (
+                        offer for offer in rank_survey_offers(state.selector_map or {})
+                        if offer.element_id == committed_element_id
+                    ),
+                    None,
+                )
+                if grounded_offer is not None:
+                    offer_identity = grounded_offer.text
+            except Exception as exc:  # noqa: BLE001 - target label remains a safe fallback
+                logger.debug("Grounded survey offer identity unavailable: %s", exc)
+            offer_fingerprint = survey_offer_fingerprint(
+                provider, offer_identity
+            )
+            run_liveness = state.survey_run_liveness.model_copy(deep=True)
+            if not run_liveness.run_id:
+                run_liveness.run_id = state.run_id
+            attempt_liveness, run_liveness = SurveyLivenessController().start_attempt(
+                run_liveness,
+                provider=provider,
+                offer_fingerprint=offer_fingerprint,
+                now=time.time(),
+            )
+            updates["survey_attempt_id"] = attempt_liveness.survey_attempt_id
+            updates["survey_liveness"] = attempt_liveness
+            updates["survey_run_liveness"] = run_liveness
+            logger.info(
+                "SURVEY_LIVENESS_EVENT %s",
+                json.dumps({
+                    **SurveyLivenessController().diagnostic(attempt_liveness, run_liveness),
+                    "step_id": state.step_number,
+                    "action": committed_verb,
+                    "element_id": str(committed_action.get("element_id") or ""),
+                    "outcome": action_outcome,
+                    "next_survey_selected": True,
+                }, separators=(",", ":")),
+            )
 
         if committed_verb == "abandon_survey" and action_ok:
             from agent_first_browse.survey.context import survey_cycle_cleanup_updates
@@ -1344,6 +1829,31 @@ async def commit_node(state: BrainState) -> dict:
             updates["survey_home_url"] = target_url or state.survey_home_url
             updates["survey_provider_start_step"] = state.step_number + 1
             updates["survey_provider_started_at"] = time.time()
+            if (
+                state.survey_liveness.abandoned
+                and state.survey_liveness.provider_boundary_verified
+            ):
+                from agent_first_browse.survey.liveness import SurveyLivenessController
+
+                retired_attempt_id = state.survey_liveness.survey_attempt_id
+                updates["survey_liveness"] = (
+                    SurveyLivenessController().retire_abandoned_attempt(
+                        state.survey_liveness
+                    )
+                )
+                updates["survey_attempt_id"] = ""
+                updates["survey_run_liveness"] = state.survey_run_liveness
+                logger.info(
+                    "SURVEY_LIFECYCLE_EVENT %s",
+                    json.dumps({
+                        "event": "survey_attempt_retired",
+                        "run_id": state.run_id,
+                        "survey_attempt_id": retired_attempt_id,
+                        "reason": reason,
+                        "provider_boundary_verified": True,
+                        "next_state": "provider_selection",
+                    }, separators=(",", ":")),
+                )
             if reason.startswith("screened_out:"):
                 updates["survey_screened_out_count"] = state.survey_screened_out_count + 1
             elif reason.startswith("abandoned:") or reason == "abandoned":
@@ -1553,6 +2063,26 @@ async def rollback_node(state: BrainState) -> dict:
     Bounded by MAX_RESTRATEGIZE; the existing error_count→recovery→finalize path
     still guarantees termination.
     """
+    if state.continuous_survey_mode and state.survey_run_liveness.exhausted:
+        return {"next_node": "finalize", "proposed_action": None}
+    if state.continuous_survey_mode and state.survey_liveness.survey_attempt_id:
+        from agent_first_browse.survey.liveness import SurveyLivenessController
+
+        liveness = SurveyLivenessController().record_rollback(
+            state.survey_liveness, changed_state=False, now=time.time()
+        )
+        if liveness.exhausted:
+            logger.warning("SURVEY_ATTEMPT_EXHAUSTED reason=%s", liveness.exhaustion_reason.value)
+            return {
+                "survey_liveness": liveness,
+                "next_node": "survey_fallback",
+                "proposed_action": None,
+                "force_vision": False,
+                "survey_abandon_required": True,
+                "survey_boundary_reason": f"SURVEY_ATTEMPT_EXHAUSTED:{liveness.exhaustion_reason.value}",
+                "survey_boundary_target_url": state.survey_home_url,
+            }
+
     from agent_first_browse.cognition.reasoning import (
         restrategize, needs_restrategy, merge_beliefs,
         RESTRATEGIZE_TACTIC, LADDER,
@@ -1638,6 +2168,25 @@ async def rollback_node(state: BrainState) -> dict:
 async def recovery_node(state: BrainState) -> dict:
     """Recovery after too many errors — reset counters and continue."""
     logger.warning("🔧 Recovery node: resetting error state after %d errors", state.error_count)
+    if state.continuous_survey_mode and state.survey_run_liveness.exhausted:
+        return {"next_node": "finalize", "proposed_action": None}
+    if state.continuous_survey_mode and state.survey_liveness.survey_attempt_id:
+        from agent_first_browse.survey.liveness import SurveyLivenessController
+
+        liveness = SurveyLivenessController().record_recovery(
+            state.survey_liveness, changed_state=False, now=time.time()
+        )
+        if liveness.exhausted:
+            logger.warning("SURVEY_ATTEMPT_EXHAUSTED reason=%s", liveness.exhaustion_reason.value)
+            return {
+                "survey_liveness": liveness,
+                "next_node": "survey_fallback",
+                "proposed_action": None,
+                "force_vision": False,
+                "survey_abandon_required": True,
+                "survey_boundary_reason": f"SURVEY_ATTEMPT_EXHAUSTED:{liveness.exhaustion_reason.value}",
+                "survey_boundary_target_url": state.survey_home_url,
+            }
     if state.continuous_survey_mode and _BREAKER and _BREAKER.tripped:
         # Avoid a hot graph loop while the breaker is OPEN. Its state machine
         # automatically becomes probe-eligible; the continuous run stays alive.
@@ -1656,6 +2205,7 @@ async def recovery_node(state: BrainState) -> dict:
         "correction_failures": 0,
         "retry_count": 0,
         "recovery_advice": "Agent recovered. Trying fresh approach.",
+        **({"survey_liveness": liveness} if state.continuous_survey_mode and state.survey_liveness.survey_attempt_id else {}),
     }
 
 
@@ -1715,6 +2265,19 @@ async def finalize_node(state: BrainState) -> dict:
         logger.warning("CampaignMemory record failed: %s", e)
 
     if state.continuous_survey_mode:
+        if state.survey_run_liveness.exhausted:
+            logger.error(
+                "SURVEY_RUN_TERMINATED %s",
+                json.dumps({
+                    "event": "survey_run_terminated",
+                    "run_id": state.run_id,
+                    "reason": (
+                        state.survey_run_liveness.exhaustion_reason.value
+                        if state.survey_run_liveness.exhaustion_reason else ""
+                    ),
+                    "diagnostic": state.done_evidence[:240],
+                }, separators=(",", ":")),
+            )
         logger.info(
             "♾️ Continuous survey session ended after %d completed cycle(s); it was not auto-completed.",
             state.survey_cycles_completed,
@@ -1763,6 +2326,7 @@ def build_brain_graph() -> StateGraph:
     g.add_node("navigator", navigator_worker)
     g.add_node("interactor", interactor_worker)
     g.add_node("extractor", extractor_worker)
+    g.add_node("survey_fallback", survey_fallback_worker)
     g.add_node("overwatch", overwatch_wrapper)
     g.add_node("done_check", done_check_node)
     g.add_node("commit", commit_node)
@@ -1786,6 +2350,7 @@ def build_brain_graph() -> StateGraph:
         "extractor": "extractor",
         "done_check": "done_check",
         "recovery": "recovery",
+        "survey_fallback": "survey_fallback",
         "finalize": "finalize",
     })
 
@@ -1793,12 +2358,14 @@ def build_brain_graph() -> StateGraph:
     g.add_edge("navigator", "overwatch")
     g.add_edge("interactor", "overwatch")
     g.add_edge("extractor", "overwatch")
+    g.add_edge("survey_fallback", "overwatch")
 
     # ── Overwatch → conditional verdict ──
     g.add_conditional_edges("overwatch", lambda s: verdict_router(s.model_dump()), {
         "commit": "commit",
         "retry": "retry",
         "rollback": "rollback",
+        "survey_fallback": "survey_fallback",
         "finalize": "finalize",
     })
 
@@ -1807,12 +2374,15 @@ def build_brain_graph() -> StateGraph:
         "commit": "commit",
         "retry": "retry",
         "rollback": "rollback",
+        "survey_fallback": "survey_fallback",
         "finalize": "finalize",
     })
 
     # ── Commit → perceive (next step cycle) ──
     def commit_router(state: BrainState) -> str:
         if state.continuous_survey_mode:
+            if state.survey_run_liveness.exhausted:
+                return "finalize"
             return "perceive"
         if state.mission_success:
             return "finalize"
@@ -1832,11 +2402,16 @@ def build_brain_graph() -> StateGraph:
     #    no destructive full replan that wipes plan progress) ──
     g.add_conditional_edges("rollback", lambda s: s.next_node or "perceive", {
         "perceive": "perceive",
+        "survey_fallback": "survey_fallback",
         "finalize": "finalize",
     })
 
-    # ── Recovery → perceive ──
-    g.add_edge("recovery", "perceive")
+    # ── Recovery → perceive or the bounded survey fallback ──
+    g.add_conditional_edges("recovery", lambda s: s.next_node or "perceive", {
+        "perceive": "perceive",
+        "survey_fallback": "survey_fallback",
+        "finalize": "finalize",
+    })
 
     # ── Finalize → END ──
     g.add_edge("finalize", END)
@@ -2162,6 +2737,11 @@ async def run_brain(objective: str, headless: bool = False):
                 configured_survey_provider_urls[selected_survey_provider_index]
                 if continuous_session and configured_survey_provider_urls else ""
             ),
+            survey_run_liveness={
+                "run_id": thread_id,
+                "started_at": time.time(),
+                "last_completion_at": time.time(),
+            },
         )
 
         try:

@@ -271,13 +271,28 @@ not control provider usage or API spend.
 The ordered `SURVEY_PROVIDER_URLS` loop starts with Qmee by default. A provider
 is rotated after `SURVEY_PROVIDER_ENTRY_STEP_LIMIT` committed browser actions or
 `SURVEY_PROVIDER_ENTRY_TIMEOUT_SECONDS` elapsed seconds if no survey answer has
-passed Overwatch verification. Once inside a survey, the
-agent abandons it only when its canonical route, normalized question, and
-meaningful form state have all remained identical for
-`SURVEY_STUCK_TIMEOUT_SECONDS` (180 by default). Volatile tracking-query values
-do not count as progress, while filling another field or matrix row does. Screen-outs, load failures, and this
-confirmed timeout close the survey target, restore the provider dashboard, and
-reset cycle-local context before selecting the next reward-per-minute offer.
+passed Overwatch verification. Once inside a survey, the legacy unchanged-page
+timeout remains an additional guard based on canonical route, normalized
+question, and meaningful form state. Volatile tracking-query values do not
+count as progress, while filling another field or matrix row does. Screen-outs,
+load failures, confirmed timeouts, and authoritative liveness exhaustion close
+the survey target, restore the provider dashboard, and reset cycle-local
+context before selecting the next eligible reward-per-minute offer.
+
+An authoritative liveness controller also bounds every logical survey attempt.
+The normal defaults are six no-progress decisions and 60 seconds in one logical
+state; independent hard breakers fire after eight decisions or 90 seconds
+without verified progress. Per-state text/correction/vision budgets are 2/1/1
+with three total model calls, recovery is limited to two attempts, and rollback
+to one. Only an Overwatch-verified question/stage transition or terminal outcome
+resets these budgets. Exhaustion returns through Overwatch to the provider,
+suppresses the failed provider-scoped offer, and selects another eligible card.
+The `SURVEY_RUN_*` limits terminate repeated nonproductive survey cycles.
+If a provider redirects to an unauthenticated login form, the agent rotates to
+a differently hosted configured provider or terminates with a
+`PROVIDER_AUTHENTICATION_REQUIRED` diagnostic when no alternative exists. It
+does not refresh the protected dashboard. Use `agent-browse login` to sign in
+once with the persistent browser profile before rerunning that provider.
 
 Routine survey perception is event-driven: true navigations retain the generous
 load ceiling, while same-page answers use `SURVEY_SAME_PAGE_SETTLE_MS`. Simple

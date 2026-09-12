@@ -18,9 +18,14 @@ References:
 from __future__ import annotations
 
 import os
-from typing import Literal, Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+
+from agent_first_browse.survey.liveness import (
+    SurveyLivenessState,
+    SurveyRunLivenessState,
+)
 
 
 def _positive_int_env(name: str, default: int, minimum: int = 1) -> int:
@@ -124,6 +129,8 @@ class BrainState(BaseModel):
     objective: str = ""
     run_id: str = ""
     survey_attempt_id: str = ""
+    survey_liveness: SurveyLivenessState = Field(default_factory=SurveyLivenessState)
+    survey_run_liveness: SurveyRunLivenessState = Field(default_factory=SurveyRunLivenessState)
     task_domain: str = ""  # auto-extracted domain (e.g., "amazon.in")
 
     # ── Plan (from PlanState) ──

@@ -936,6 +936,11 @@ def survey_cycle_cleanup_updates(
         "survey_stuck_elapsed_seconds": 0.0,
         "survey_stuck_timed_out": False,
         "survey_action_no_effect_counts": {},
+        "survey_hold_identity": "",
+        "survey_hold_count": 0,
+        "survey_gate_exhausted": False,
+        "survey_offer_id": "",
+        "survey_offer_signature": "",
         "survey_context_resets": int(state.get("survey_context_resets", 0) or 0) + 1,
     }
 

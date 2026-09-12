@@ -211,6 +211,34 @@ def test_qmee_abandonment_executes_with_fresh_dashboard(monkeypatch):
     assert captured["fresh_dashboard"] is True
 
 
+def test_survey_offer_selection_allows_bounded_click_fallbacks(monkeypatch):
+    captured = {}
+
+    async def click(**kwargs):
+        captured.update(kwargs)
+        return {
+            "success": False,
+            "strategy": "",
+            "navigated": False,
+            "dom_changed": False,
+            "error": "no observable effect",
+        }
+
+    monkeypatch.setattr(mcp_tools, "mcp_click", click)
+
+    outcome = asyncio.run(overwatch._execute_action({
+        "verb": "click",
+        "element_id": "e7",
+        "x": 100,
+        "y": 100,
+        "target_name": "42 PTS Another Insights Survey",
+        "answer_basis": "reward_per_minute",
+    }, None))
+
+    assert "FAILED" in outcome
+    assert captured["replay_safe"] is True
+
+
 def test_qmee_active_marker_uses_truthful_previous_boundary():
     selector_map = {
         "e1": {"kind": "button", "text": "I'd like to do this survey instead"},

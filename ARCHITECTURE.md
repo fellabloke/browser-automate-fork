@@ -92,6 +92,22 @@ owned by `agent_first_browse.logging`. `agent_first_browse.promotion`
 owns the separate promotion/browser-promoter graph, state, integrations,
 database, and promotion-only observability.
 
+### Survey liveness
+
+`agent_first_browse.survey.liveness` owns the monotonic survey-attempt and
+run-level liveness policy. Typed controller state is carried by `BrainState`;
+the graph consumes decision, recovery, rollback, model, and wall-clock budgets.
+Only Overwatch-verified logical transitions or terminal survey evidence reset
+attempt budgets. Exhaustion converges on `SURVEY_ATTEMPT_EXHAUSTED`, after which
+the only permitted proposal is the guarded `abandon_survey` return to the known
+provider boundary. Overwatch independently rejects stale, abandoned, or
+exhausted-attempt proposals. Failed offer identities are provider-scoped and
+suppressed for the remainder of the run; run-level limits bound repeated failed
+surveys and provider returns.
+Provider authentication is an entry boundary, not a survey recovery tactic:
+an observed login form rotates to a differently hosted configured provider, or
+terminates the run when no authenticated alternative exists.
+
 ## Promotion boundary
 
 Promotion is a separate domain graph. It uses canonical browser helpers and

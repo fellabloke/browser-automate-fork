@@ -27,6 +27,10 @@ from agent_first_browse.workers.schemas import WorkerAction
 logger = get_logger("workers")
 
 
+class _SurveyModelBudgetExhausted(RuntimeError):
+    """Internal control signal; never crosses the worker state boundary."""
+
+
 _SUPPORTED_WORKER_ACTIONS = {
     "goto", "click", "type", "scroll", "press_enter", "wait", "done",
     "hover", "select_option", "press_key", "press_combo", "drag_and_drop",
@@ -202,10 +206,56 @@ async def invoke_worker(
     survey_profile_render = state.get("survey_profile_render", "")
     survey_cycle_memory_render = state.get("survey_cycle_memory_render", "")
     model_wait_seconds = 0.0
+    liveness = None
+    run_liveness = None
+    liveness_controller = None
+    text_model_calls_this_worker = 0
+    if state.get("continuous_survey_mode"):
+        try:
+            from agent_first_browse.survey.liveness import (
+                SurveyLivenessController,
+                SurveyLivenessState,
+                SurveyRunLivenessState,
+            )
+
+            liveness_controller = SurveyLivenessController()
+            liveness = SurveyLivenessState.model_validate(state.get("survey_liveness") or {})
+            run_liveness = SurveyRunLivenessState.model_validate(
+                state.get("survey_run_liveness") or {"run_id": state.get("run_id", "")}
+            )
+        except Exception as exc:
+            logger.error("Survey liveness state is invalid; refusing model activity: %s", exc)
+            raise
 
     async def timed_invoke(*args, **kwargs):
         """Measure model time so survey inactivity excludes inference latency."""
-        nonlocal model_wait_seconds
+        nonlocal model_wait_seconds, liveness, run_liveness, text_model_calls_this_worker
+        if liveness_controller is not None and liveness is not None and run_liveness is not None:
+            explicit_kind = kwargs.pop("_liveness_kind", "")
+            is_vision_chain = bool(
+                explicit_kind == "vision"
+                or kwargs.get("base64_image")
+                or (args and vision_chain is not None and args[0] is vision_chain)
+            )
+            if is_vision_chain:
+                kind = "vision"
+            elif explicit_kind == "correction" or text_model_calls_this_worker:
+                kind = "correction"
+            else:
+                kind = "text"
+            liveness, run_liveness = liveness_controller.record_model_call(
+                liveness, run_liveness, kind=kind, now=time.time()
+            )
+            if liveness.exhausted or run_liveness.exhausted:
+                raise _SurveyModelBudgetExhausted(
+                    (
+                        liveness.exhaustion_reason.value
+                        if liveness.exhaustion_reason
+                        else "RUN_LIVENESS_EXHAUSTED"
+                    )
+                )
+            if kind != "vision":
+                text_model_calls_this_worker += 1
         started = time.monotonic()
         try:
             return await invoke_fn(*args, **kwargs)
@@ -248,6 +298,26 @@ async def invoke_worker(
                         "🚫 Skipping previously unsupported survey offer(s): %s",
                         ", ".join(sorted(survey_unavailable_offer_ids)),
                     )
+            from urllib.parse import urlsplit
+            from agent_first_browse.survey.liveness import suppressed_offer_element_ids
+
+            liveness_provider = str(
+                (state.get("survey_liveness") or {}).get("provider")
+                if isinstance(state.get("survey_liveness"), dict) else ""
+            )
+            provider = liveness_provider or (
+                urlsplit(str(state.get("survey_home_url") or current_url)).hostname or ""
+            )
+            run_state = state.get("survey_run_liveness") or {}
+            failed_offers = (
+                run_state.get("failed_offers", [])
+                if isinstance(run_state, dict) else getattr(run_state, "failed_offers", [])
+            )
+            survey_unavailable_offer_ids.update(suppressed_offer_element_ids(
+                provider,
+                state.get("selector_map", {}) or {},
+                failed_offers,
+            ))
         except Exception as exc:  # noqa: BLE001
             logger.debug("Survey offer quarantine skipped (non-fatal): %s", exc)
 
@@ -611,6 +681,13 @@ async def invoke_worker(
             **worker_invoke_kwargs,
         )
         logger.info("Worker answered by: %s", used_model)
+    except _SurveyModelBudgetExhausted as exc:
+        logger.warning("SURVEY_MODEL_ACTIVITY_BLOCKED reason=%s", exc)
+        return {
+            "proposed_action": None,
+            "survey_liveness": liveness,
+            "survey_run_liveness": run_liveness,
+        }
     except RuntimeError as e:
         wait_secs = 0.5 if survey_handoff else 5.0
         # If the text worker is unavailable while the browser is already stuck,
@@ -678,15 +755,24 @@ async def invoke_worker(
                 else:
                     logger.warning("👁️ Observer could not produce a grounded recovery action")
                     await asyncio.sleep(wait_secs)
-                    return {}
+                    return {
+                        "survey_liveness": liveness,
+                        "survey_run_liveness": run_liveness,
+                    }
             else:
                 logger.warning("👁️ Observer unavailable during stalled-worker recovery")
                 await asyncio.sleep(wait_secs)
-                return {}
+                return {
+                    "survey_liveness": liveness,
+                    "survey_run_liveness": run_liveness,
+                }
         else:
             logger.error("Worker LLM FAILURE: %s — waiting %.1fs", e, wait_secs)
             await asyncio.sleep(wait_secs)
-            return {}  # Empty update — step will be retried
+            return {
+                "survey_liveness": liveness,
+                "survey_run_liveness": run_liveness,
+            }
 
     # Survey runs are autonomous. Drag challenges
     # often use canvas/custom elements omitted from accessibility snapshots, so
@@ -1622,7 +1708,7 @@ async def invoke_worker(
     webdreamer_update: dict[str, Any] = {}
     try:
         from agent_first_browse.config.feature_flags import webdreamer_enabled
-        if (webdreamer_enabled() and not grounded_survey_choice
+        if (webdreamer_enabled() and not survey_handoff and not grounded_survey_choice
                 and not vision_resolved and not vision_attempted
                 and dreamer is not None and clarity_sig is not None
                 and clarity_sig.uncertain):
@@ -1963,6 +2049,9 @@ async def invoke_worker(
             logger.debug("Survey transaction preparation skipped (non-fatal): %s", exc)
 
     # ── Action dedup tracking ──
+    event_liveness = liveness.model_dump(mode="json") if liveness is not None else (
+        state.get("survey_liveness") or {}
+    )
     logger.info("SURVEY_ACTION_EVENT %s", json.dumps({
         "event": "survey_action_proposal",
         "run_id": state.get("run_id", ""),
@@ -1978,6 +2067,20 @@ async def invoke_worker(
         "gate_verdict": "hold" if proposed.get("survey_gate_hold") else "allow",
         "vision_requested": bool(proposed.get("vision_requested") or proposed.get("vision_used")),
         "hold_count": proposed.get("hold_count", state.get("survey_hold_count", 0)),
+        "logical_state_id": event_liveness.get("logical_state_id", ""),
+        "no_progress_cycles": event_liveness.get("no_progress_cycles", 0),
+        "same_state_cycles": event_liveness.get("same_state_cycles", 0),
+        "text_calls_since_progress": event_liveness.get("text_calls_since_progress", 0),
+        "correction_calls_since_progress": event_liveness.get(
+            "correction_calls_since_progress", 0
+        ),
+        "vision_calls_since_progress": event_liveness.get("vision_calls_since_progress", 0),
+        "total_model_calls_since_progress": event_liveness.get(
+            "total_model_calls_since_progress", 0
+        ),
+        "recoveries_since_progress": event_liveness.get("recovery_attempts_since_progress", 0),
+        "rollbacks_since_progress": event_liveness.get("rollbacks_since_progress", 0),
+        "liveness_exhaustion_reason": event_liveness.get("exhaustion_reason") or "",
     }, separators=(",", ":")))
     current_sig = f"{proposed['verb']}:{(proposed.get('text') or 'none')[:30]}"
     last_sig = state.get("last_action_signature", "")
@@ -1997,6 +2100,8 @@ async def invoke_worker(
             int(proposed.get("hold_count", 0) or 0) >= 2
             and proposed.get("survey_gate_hold")
         ),
+        **({"survey_liveness": liveness, "survey_run_liveness": run_liveness}
+           if liveness is not None and run_liveness is not None else {}),
         # expose the bound target so Overwatch (reality note) and the
         # done-judge can keep the agent locked on the right item.
         "bound_target": (bound_target.phrase if bound_target else ""),
