@@ -145,6 +145,7 @@ async def _validate_coord_click(
             timeout_seconds=VISION_MODEL_TIMEOUT_SECONDS,
             total_timeout_seconds=VISION_FAILOVER_BUDGET_SECONDS,
             timeout_cooldown_seconds=VISION_TIMEOUT_COOLDOWN_SECONDS,
+            purpose="coordinate_correction",
             _liveness_kind=liveness_kind,
         )
         if result is None:
@@ -274,6 +275,10 @@ async def invoke_worker(
     async def timed_invoke(*args, **kwargs):
         """Measure model time so survey inactivity excludes inference latency."""
         nonlocal model_wait_seconds, liveness, run_liveness, text_model_calls_this_worker
+        kwargs.setdefault("survey_attempt_id", str(state.get("survey_attempt_id") or ""))
+        kwargs.setdefault("browser_step_id", str(state.get("step_number", "") or ""))
+        kwargs.setdefault("snapshot_revision", str(state.get("snapshot_revision") or ""))
+        kwargs.setdefault("evidence_fingerprint", str(state.get("survey_page_fingerprint") or ""))
         if liveness_controller is not None and liveness is not None and run_liveness is not None:
             explicit_kind = kwargs.pop("_liveness_kind", "")
             if explicit_kind in {"text", "correction", "vision"}:
@@ -723,6 +728,7 @@ async def invoke_worker(
         decision, used_model = await timed_invoke(
             failover_chain, messages, WorkerAction,
             breaker, health_tracker=health_tracker,
+            purpose="worker_decision",
             **worker_invoke_kwargs,
         )
         logger.info("Worker answered by: %s", used_model)
@@ -999,6 +1005,7 @@ async def invoke_worker(
             corrected, corrected_model = await timed_invoke(
                 failover_chain, messages + [correction], WorkerAction,
                 breaker, health_tracker=health_tracker,
+                purpose="worker_correction",
                 **worker_invoke_kwargs,
             )
             decision, used_model = corrected, corrected_model
@@ -1108,6 +1115,7 @@ async def invoke_worker(
                 corrected, corrected_model = await timed_invoke(
                     failover_chain, messages + [correction], WorkerAction,
                     breaker, health_tracker=health_tracker,
+                    purpose="worker_correction",
                     **worker_invoke_kwargs,
                 )
                 corrected_profile_violation = ""

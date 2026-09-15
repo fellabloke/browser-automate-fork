@@ -11,9 +11,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+
+from ..telemetry import emit_provider_event, extract_response_metadata
+from .failover import invoke_json_mode
 from .health import ProviderHealthTracker, base_model_name, normalize_model_id
 from .schemas import ModelClient
-from .failover import invoke_json_mode
 
 try:
     from agent_first_browse.logging import get_logger
@@ -89,6 +91,23 @@ async def probe_and_prune(
             reps[key] = model
 
     cached_count = sum(1 for model in reps.values() if health.probe_cache_fresh(model.name))
+    for model in reps.values():
+        if health.probe_cache_fresh(model.name):
+            emit_provider_event({
+                "provider": model.provider, "model": model.name,
+                "capability": model.pipeline, "purpose": "capability_probe",
+                "result": "skipped", "failure_class": None,
+                "capability_probe": True, "cache_hit": True,
+                "skip_reason": "probe_cache_fresh",
+            }, logger)
+        elif health.is_hard_dead(model.name):
+            emit_provider_event({
+                "provider": model.provider, "model": model.name,
+                "capability": model.pipeline, "purpose": "capability_probe",
+                "result": "skipped", "failure_class": "MODEL_NOT_FOUND",
+                "capability_probe": True, "cache_hit": True,
+                "skip_reason": "hard_dead_cache",
+            }, logger)
     reps = {
         key: model
         for key, model in reps.items()
@@ -151,31 +170,57 @@ async def probe_and_prune(
             else timeout
         )
         started = time.monotonic()
+        request_group_id = f"probe:{time.monotonic_ns()}"
+
+        def probe_event(*, result, failure_class=None, response=None, timeout_occurred=False, attempt=1, detail=""):
+            emit_provider_event({
+                "request_group_id": request_group_id,
+                "provider": model.provider, "model": model.name,
+                "model_instance": model.name, "capability": model.pipeline,
+                "purpose": "capability_probe", "attempt_number": attempt,
+                "result": result, "failure_class": failure_class,
+                "latency_ms": round((time.monotonic() - started) * 1000),
+                "timeout": timeout_occurred,
+                "rate_limited": failure_class in {"RATE_LIMIT", "QUOTA"},
+                "capability_probe": True,
+                "sanitized_diagnostic": detail,
+                **extract_response_metadata(response),
+            }, logger)
+
         try:
-            await asyncio.wait_for(
+            response = await asyncio.wait_for(
                 model.client.with_structured_output(_CapProbe).ainvoke(cap_messages),
                 timeout=probe_timeout,
             )
+            probe_event(result="success", response=response)
             return combo_key, time.monotonic() - started, "capable", "strict"
         except asyncio.TimeoutError:
+            probe_event(result="failure", failure_class="TIMEOUT", timeout_occurred=True, detail="capability probe timeout")
             return combo_key, time.monotonic() - started, "timeout", None
         except Exception as exc:
             status = kind(exc)
             if status == "dead":
+                probe_event(result="failure", failure_class="MODEL_NOT_FOUND", detail=str(exc)[:120])
                 return combo_key, time.monotonic() - started, "dead", str(exc)[:120]
             if status == "transient":
+                probe_event(result="failure", failure_class="RATE_LIMIT", detail=str(exc)[:100])
                 return combo_key, time.monotonic() - started, "transient", str(exc)[:100]
+            probe_event(result="failure", failure_class="SCHEMA_INCOMPATIBILITY", detail=str(exc)[:120])
             try:
-                await asyncio.wait_for(
+                response = await asyncio.wait_for(
                     invoke_json_mode(model.client, cap_messages, _CapProbe, probe_timeout),
                     timeout=probe_timeout,
                 )
+                probe_event(result="success", response=response, attempt=2, detail="json-mode")
                 return combo_key, time.monotonic() - started, "capable", "json-mode"
             except asyncio.TimeoutError:
+                probe_event(result="failure", failure_class="TIMEOUT", timeout_occurred=True, attempt=2, detail="json-mode probe timeout")
                 return combo_key, time.monotonic() - started, "timeout", None
             except Exception as rescue_exc:
                 if kind(rescue_exc) == "transient":
+                    probe_event(result="failure", failure_class="RATE_LIMIT", attempt=2, detail=str(rescue_exc)[:100])
                     return combo_key, time.monotonic() - started, "transient", str(rescue_exc)[:100]
+                probe_event(result="failure", failure_class="SCHEMA_INCOMPATIBILITY", attempt=2, detail=str(rescue_exc)[:100])
                 return combo_key, time.monotonic() - started, "incapable", str(rescue_exc)[:100]
 
     logger.info("🔬 Capability-probing %d (provider, model) combos (≤%.0fs)...", len(reps), timeout)

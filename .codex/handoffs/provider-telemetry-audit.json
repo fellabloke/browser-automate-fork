@@ -1,0 +1,75 @@
+{
+  "task": "provider-telemetry-and-codex-efficiency",
+  "status": "audit_complete",
+  "audit_date": "2026-09-15",
+  "source_revision": "1c223743b851975be374b4b05d2d6b6a11df1a46",
+  "git_status": "clean",
+  "runtime_path": [
+    "agent_first_browse.cli.main",
+    "agent_first_browse.agent.graph.run_brain",
+    "ModelRegistry.get_instance",
+    "models.probes.probe_and_prune",
+    "models.routing.order_failover_chain",
+    "models.failover.invoke_with_failover",
+    "models.health.ProviderHealthTracker",
+    "perception.vision.consult",
+    "verification.Overwatch",
+    "agent_first_browse.logging"
+  ],
+  "files_inspected": [
+    "src/agent_first_browse/agent/graph.py",
+    "src/agent_first_browse/models/failover.py",
+    "src/agent_first_browse/models/probes.py",
+    "src/agent_first_browse/models/health.py",
+    "src/agent_first_browse/models/routing.py",
+    "src/agent_first_browse/models/providers.py",
+    "src/agent_first_browse/models/registry.py",
+    "src/agent_first_browse/workers/decision.py",
+    "src/agent_first_browse/perception/vision.py",
+    "src/agent_first_browse/logging.py",
+    "src/agent_first_browse/agent/state.py",
+    "scripts/check.sh",
+    "scripts/diagnostics/verify_runtime.py",
+    "tests/unit/test_model_failover.py",
+    "tests/unit/test_model_probes.py",
+    "tests/regression/test_vision.py",
+    "tests/regression/test_survey_speed.py"
+  ],
+  "findings": [
+    {"id":"TEL-001","category":"telemetry","priority":"P0","confidence":"confirmed","summary":"PROCESS_RUN_ID is not guaranteed to equal BrainState.run_id.","files":["models/failover.py","agent/graph.py"],"tests":["run-id correlation"]},
+    {"id":"TEL-002","category":"telemetry","priority":"P0","confidence":"confirmed","summary":"No normalized capability/purpose across shared model calls.","files":["models/failover.py","workers/decision.py","cognition/*","verification/outcome.py"],"tests":["purpose propagation"]},
+    {"id":"TEL-005","category":"telemetry","priority":"P0","confidence":"confirmed","summary":"Successful same-model repairs are not emitted as separate events.","files":["models/failover.py","models/providers.py"],"tests":["repair event ordering"]},
+    {"id":"TEL-006","category":"telemetry","priority":"P0","confidence":"confirmed","summary":"Failover relationships are implicit in log order.","files":["models/failover.py"],"tests":["failover linkage"]},
+    {"id":"TEL-009","category":"telemetry","priority":"P0","confidence":"confirmed","summary":"Cooldown/quota/health transitions are not attached to attempts.","files":["models/failover.py","models/health.py"],"tests":["health transitions"]},
+    {"id":"TEL-012","category":"telemetry","priority":"P0","confidence":"confirmed","summary":"Actual provider usage is not normalized; only estimated input tokens feed the local ledger.","files":["models/failover.py","models/providers.py"],"tests":["metadata present/absent"]},
+    {"id":"TEL-015","category":"telemetry","priority":"P0","confidence":"confirmed","summary":"Attempts lack browser step, snapshot, and evidence correlation.","files":["agent/graph.py","agent/state.py","workers/decision.py","perception/vision.py"],"tests":["evidence correlation"]},
+    {"id":"TEL-016","category":"telemetry","priority":"P0","confidence":"confirmed","summary":"No automatic per-run provider summary exists.","files":["logging.py","agent/graph.py"],"tests":["summary aggregation"]},
+    {"id":"PROV-001","category":"provider_efficiency","priority":"P1","confidence":"high","summary":"Fresh uncached processes burst one probe per provider/model/pipeline combination.","files":["agent/graph.py","models/probes.py"],"tests":["probe count/cache"]},
+    {"id":"PROV-004","category":"provider_efficiency","priority":"P1","confidence":"medium","summary":"Repeated inference on unchanged browser evidence is possible but unmeasured.","files":["agent/graph.py","workers/decision.py","perception/vision.py"],"tests":["unchanged evidence"]},
+    {"id":"PROV-005","category":"provider_efficiency","priority":"P1","confidence":"high","summary":"Auxiliary/cognitive calls are not consistently distinguishable from worker calls.","files":["cognition/*","models/failover.py"],"tests":["purpose propagation"]},
+    {"id":"CDX-001","category":"codex_efficiency","priority":"P1","confidence":"confirmed","summary":"No task-local brief preserves discoveries between agent sessions.","files":[".codex/handoffs","scripts/README.md"],"tests":["artifact format"]},
+    {"id":"CDX-002","category":"codex_efficiency","priority":"P1","confidence":"confirmed","summary":"Large plain-text logs have no deterministic compact provider parser.","files":["scripts/diagnostics","logging.py"],"tests":["log parser fixtures"]},
+    {"id":"CDX-003","category":"codex_efficiency","priority":"P1","confidence":"confirmed","summary":"No source-revision evidence cache prevents repeated checks.","files":["scripts/diagnostics","scripts/check.sh"],"tests":["cache invalidation"]}
+  ],
+  "implementation_order": [
+    {"priority":"P0","items":["run-scoped telemetry context","normalized attempt/probe/repair events","repair and failover linkage","health/cooldown/cache state","nullable provider metadata","run summary","deterministic log parser"]},
+    {"priority":"P1","items":["candidate skip events","explicit purpose at call sites","browser evidence fingerprints","deterministic provider/browser fixtures","task-local brief and evidence cache","measure probe burst before policy changes"]},
+    {"priority":"P2","items":["promotion telemetry boundary","versioned pricing/cost reporting","external export/concurrency dashboards"]}
+  ],
+  "architectural_invariants": [
+    "canonical runtime remains under src/agent_first_browse",
+    "BrainState is orchestration source of truth",
+    "workers propose; Overwatch verifies and commits",
+    "DOM/accessibility first; vision is bounded escalation",
+    "preserve provider ordering, health, cooldown, quota, retry, and failover semantics",
+    "same-model structured repair precedes provider failover",
+    "preserve intent-journal/idempotency and continuous-survey safety boundaries",
+    "telemetry must redact secrets and not add live-provider requirements"
+  ],
+  "unresolved_questions": [
+    {"question":"Which exact usage/request fields are returned by installed provider SDKs?","blocks":"no; keep fields nullable"},
+    {"question":"Should promotion traffic be in the primary report?","blocks":"no; separate phase"},
+    {"question":"What is the retention policy for long-run JSONL?","blocks":"no; bounded local baseline first"},
+    {"question":"What is the canonical browser_step_id across retries?","blocks":"no; snapshot fingerprint is interim correlation"}
+  ]
+}

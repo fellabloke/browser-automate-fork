@@ -292,7 +292,7 @@ async def planner_node(state: BrainState) -> dict:
     try:
         plan, _ = await _INVOKE_FN(
             _AUXILIARY_CHAIN or _FAILOVER_CHAIN, [sys_msg, user_msg], StrategicPlan,
-            _BREAKER, health_tracker=_HEALTH_TRACKER,
+            _BREAKER, health_tracker=_HEALTH_TRACKER, purpose="planner",
         )
         strategy = (getattr(plan, "strategy", "") or "").strip()
         success_criteria = (getattr(plan, "success_criteria", "") or "").strip()
@@ -2759,6 +2759,11 @@ async def run_brain(objective: str, headless: bool = False):
     global _VISION_CHAIN, _AUDIO_CHAIN, _BREAKER, _HEALTH_TRACKER
     global _INVOKE_FN, _CRITIC, _DREAMER, _PRM_CRITIC, _SKILL_MEM, _DISPLAY_SETUP_ACTIVE
 
+    from agent_first_browse.telemetry import start_run, stop_run
+
+    run_id = f"brain_{int(time.time())}"
+    run_telemetry, run_telemetry_tokens = start_run(run_id)
+
     # ── Import existing modules ──
     from agent_first_browse.browser.runtime import (
         launch_browser, SessionGuard, shutdown_browser,
@@ -2831,6 +2836,11 @@ async def run_brain(objective: str, headless: bool = False):
 
     if not _FAILOVER_CHAIN:
         logger.error("No LLM clients available. Check API keys in .env.")
+        logger.info(
+            "PROVIDER_RUN_SUMMARY %s",
+            json.dumps(run_telemetry.summary(), separators=(",", ":"), ensure_ascii=False),
+        )
+        stop_run(run_telemetry_tokens)
         await shutdown_browser(_CONTEXT)
         guard.detach()
         return
@@ -3027,7 +3037,7 @@ async def run_brain(objective: str, headless: bool = False):
             int(os.getenv("CONTINUOUS_GRAPH_RECURSION_LIMIT", "1000000"))
             if continuous_session else 1000
         )
-        thread_id = f"brain_{int(time.time())}"
+        thread_id = run_id
         config = {
             "configurable": {"thread_id": thread_id},
             "recursion_limit": recursion_limit,
@@ -3134,6 +3144,15 @@ async def run_brain(objective: str, headless: bool = False):
             logger.error("💥 Brain crash: %s", e)
             logger.error(traceback.format_exc())
         finally:
+            try:
+                logger.info(
+                    "PROVIDER_RUN_SUMMARY %s",
+                    json.dumps(run_telemetry.summary(), separators=(",", ":"), ensure_ascii=False),
+                )
+                logger.info("%s", run_telemetry.human_summary())
+            except Exception as exc:
+                logger.warning("Provider telemetry summary failed (non-fatal): %s", exc)
+            stop_run(run_telemetry_tokens)
             try:
                 await shutdown_browser(_CONTEXT)
             except Exception as e:

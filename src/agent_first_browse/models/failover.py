@@ -14,6 +14,7 @@ from collections import deque
 from datetime import datetime
 from typing import Any
 
+from ..telemetry import emit_candidate_event, emit_provider_event, extract_response_metadata
 from .health import ProviderHealthTracker, _float_env, _int_env
 from .routing import order_failover_chain
 from .schemas import ModelClient
@@ -47,6 +48,7 @@ PROCESS_RUN_ID = os.getenv("RUN_ID", "") or datetime.now().strftime("run_%Y%m%d_
 
 PROVIDER_FAILURE_CLASSES = (
     "SUCCESS", "TIMEOUT", "RATE_LIMIT", "QUOTA", "HTTP_ERROR",
+    "AUTHENTICATION", "MODEL_NOT_FOUND",
     "MALFORMED_STRUCTURED_OUTPUT", "EMPTY_STRUCTURED_OUTPUT",
     "SCHEMA_INCOMPATIBILITY", "TRANSPORT_ERROR", "SAFETY_REFUSAL", "UNKNOWN",
 )
@@ -93,6 +95,10 @@ def classify_provider_error(
     cls = metadata["exception_class"].lower()
     if isinstance(exc, asyncio.TimeoutError) or "timeout" in cls:
         category = "TIMEOUT"
+    elif status == 401 or any(x in text for x in ("unauthorized", "invalid api key", "authentication")):
+        category = "AUTHENTICATION"
+    elif status in {404, 410} or any(x in text for x in ("model not found", "model_not_found", "does not exist", "decommissioned")):
+        category = "MODEL_NOT_FOUND"
     elif status == 429 or any(x in text for x in ("rate limit", "rate_limit", "resource_exhausted")):
         category = "QUOTA" if any(x in text for x in ("daily", "per day", "quota exceeded", "allocation")) else "RATE_LIMIT"
     elif (status is not None and status >= 400) or re.search(
@@ -379,6 +385,12 @@ async def invoke_with_failover(
     base64_image: str | None = None,
     role: str | None = None,
     max_attempts: int | None = None,
+    purpose: str | None = None,
+    evidence_changed_since_prior_call: bool | None = None,
+    survey_attempt_id: str = "",
+    browser_step_id: str = "",
+    snapshot_revision: str = "",
+    evidence_fingerprint: str = "",
 ) -> tuple[Any, str]:
     """Invoke candidates in order with the existing bounded recovery policy."""
     _health = health or health_tracker
@@ -419,6 +431,13 @@ async def invoke_with_failover(
                 mc for mc in ordered if mc.name != preferred
             ]
     deadline = time.monotonic() + total_timeout_seconds if total_timeout_seconds and total_timeout_seconds > 0 else None
+    schema_name = getattr(schema, "__name__", "__structured_output__") if schema is not None else ""
+    capability = "vision" if base64_image else str(getattr(entries[0], "pipeline", "text") or "text")
+    purpose = purpose or {
+        "VISION": "vision_diagnosis",
+        "CAPTCHA": "vision_diagnosis",
+        "AUXILIARY": "auxiliary",
+    }.get(attempt_role.upper(), "worker_decision")
 
     if _health:
         quota_guarded = {mc.name for mc in ordered if _health.in_quota_guard(mc.name, critical=mc.critical)}
@@ -427,14 +446,30 @@ async def invoke_with_failover(
         if quota_guarded:
             logger.info("🧮 QUOTA GUARD: parked %d key/model instance(s) at their configured free-limit threshold", len(quota_guarded))
     else:
+        quota_guarded = set()
         hot, cooled = ordered, []
     passes = [hot] if hot else []
     if _env_flag("MODEL_ALLOW_COOLED_LAST_RESORT", False) and cooled:
         passes.append(cooled)
+    for index, candidate in enumerate(ordered):
+        if candidate.name in quota_guarded:
+            reason = "quota_guard"
+            selected = False
+        elif candidate.name in cooled:
+            reason = "cooldown"
+            selected = False
+        else:
+            reason = "eligible"
+            selected = candidate in hot
+        emit_candidate_event({
+            "provider": candidate.provider, "model": candidate.name,
+            "capability": capability, "purpose": purpose or "unknown",
+            "rank": index, "selected": selected, "reason": reason,
+            "health_state": "available" if selected else reason,
+        }, logger)
     if not passes:
         raise RuntimeError("All reliable model instances are cooling down or quota-guarded")
 
-    schema_name = getattr(schema, "__name__", "__structured_output__") if schema is not None else ""
     last_error = ""
     attempt_no = 0
     attempted_providers: set[str] = set()
@@ -446,23 +481,62 @@ async def invoke_with_failover(
     timeout_strikes: dict[str, int] = {}
     provider_timeout_strikes: dict[str, int] = {}
     estimated_input_tokens = estimate_input_tokens(messages, schema)
+    request_group_id = f"{PROCESS_RUN_ID}:{time.monotonic_ns()}"
+    last_attempt_name: str | None = None
+    previous_attempt_name: str | None = None
 
-    def attempt_event(mc, attempt, started, *, classification, metadata=None,
-                      repair_attempted=False, repair_type="", ultimately_used=False):
+    def health_snapshot(name: str) -> dict[str, Any]:
+        if _health is None:
+            return {}
+        state = _health._get(name)
+        return {
+            "consecutive_failures": int(state.get("consecutive_failures", 0) or 0),
+            "p_fail": round(float(state.get("p_fail", 0.0) or 0.0), 4),
+            "cooldown_active": _health.in_cooldown(name),
+            "timeout_cooldown_active": _health.in_timeout_cooldown(name),
+            "hard_dead": _health.is_hard_dead(name),
+            "last_failure_class": str(state.get("last_failure_class", "") or "")[:80],
+        }
+
+    def attempt_event(
+        mc, attempt, started, *, classification, metadata=None, result="failure",
+        response_metadata=None, purpose_override=None, repair_number=0,
+        repair_type="", timeout_occurred=False, health_before=None, health_after=None,
+    ):
         details = metadata or {}
+        usage = response_metadata or {}
+        previous = previous_attempt_name if repair_number == 0 else None
         event = {
-            "run_id": PROCESS_RUN_ID, "timestamp": datetime.now().isoformat(),
-            "provider": mc.provider, "model": mc.name, "role": attempt_role,
-            "credential": mc.credential_id or "anonymous", "attempt": attempt,
-            "timeout": round(timeout, 3), "elapsed_ms": round((time.monotonic() - started) * 1000),
+            "timestamp": datetime.now().isoformat(), "request_group_id": request_group_id,
+            "provider": mc.provider, "model": mc.name, "model_instance": mc.name,
+            "capability": capability, "purpose": purpose_override or purpose,
+            "attempt_number": attempt, "repair_number": repair_number,
+            "latency_ms": round((time.monotonic() - started) * 1000),
+            "result": result, "failure_class": classification if result != "success" else None,
             "http_status": details.get("http_status"), "exception_class": details.get("exception_class", ""),
-            "classification": classification, "response_size": details.get("response_size", 0),
+            "timeout": bool(timeout_occurred),
+            "rate_limited": classification in {"RATE_LIMIT", "QUOTA"},
+            "cooldown_active": bool((health_before or {}).get("cooldown_active", False)),
+            "capability_probe": False, "cache_hit": False,
+            "failover_from": previous,
+            "failover_to": mc.name if previous else None,
+            "request_id": usage.get("request_id"),
+            "input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens"),
+            "total_tokens": usage.get("total_tokens"),
+            "rate_limit": usage.get("rate_limit", {}),
+            "estimated_input_tokens": estimated_input_tokens,
+            "health_before": health_before or {}, "health_after": health_after or {},
+            "response_size": details.get("response_size", 0),
             "response_hash": details.get("response_hash", ""),
             "sanitized_diagnostic": details.get("diagnostic", "")[:500],
-            "repair_attempted": repair_attempted, "repair_type": repair_type,
-            "ultimately_used": ultimately_used,
+            "repair_type": repair_type,
+            "evidence_changed_since_prior_call": evidence_changed_since_prior_call,
+            "survey_attempt_id": survey_attempt_id,
+            "browser_step_id": browser_step_id,
+            "snapshot_revision": snapshot_revision,
+            "evidence_fingerprint": evidence_fingerprint,
         }
-        logger.info("MODEL_ATTEMPT_EVENT %s", json.dumps(event, separators=(",", ":"), ensure_ascii=False))
+        emit_provider_event(event, logger)
 
     for pass_entries in passes:
         pass_entries = list(pass_entries)
@@ -471,8 +545,16 @@ async def invoke_with_failover(
             family_scope = ProviderHealthTracker._family_scope(name)
             timeout_scope = ProviderHealthTracker._timeout_scope(name)
             if family_scope in oversized_scopes or timeout_scope in timed_out_families:
+                emit_candidate_event({
+                    "provider": mc.provider, "model": mc.name, "capability": capability,
+                    "purpose": purpose, "selected": False, "reason": "request_family_cooldown",
+                }, logger)
                 continue
             if _health and _health.in_timeout_cooldown(name):
+                emit_candidate_event({
+                    "provider": mc.provider, "model": mc.name, "capability": capability,
+                    "purpose": purpose, "selected": False, "reason": "timeout_cooldown",
+                }, logger)
                 continue
             remaining = deadline - time.monotonic() if deadline is not None else None
             if remaining is not None and remaining <= 0:
@@ -486,6 +568,8 @@ async def invoke_with_failover(
                 cross_provider_rescues += 1
             attempt_no += 1
             attempted_providers.add(provider)
+            previous_attempt_name = last_attempt_name
+            last_attempt_name = name
 
             adaptive = _health.adaptive_timeout(name) if _health else timeout_seconds
             effective_floor = min(MODEL_TIMEOUT_FLOOR_SECONDS, timeout_seconds) if timeout_seconds > 0 else MODEL_TIMEOUT_FLOOR_SECONDS
@@ -525,6 +609,7 @@ async def invoke_with_failover(
 
             use_json_mode = bool(schema is not None and _health and _health.is_schema_blacklisted(name, schema_name))
             t0 = time.monotonic()
+            health_before = health_snapshot(name)
             try:
                 if _health:
                     if name.startswith("gemini-"):
@@ -543,17 +628,27 @@ async def invoke_with_failover(
                     _health.set_preferred_for_role(attempt_role, name)
                 if breaker:
                     breaker.record_success()
-                attempt_event(mc, attempt_no, t0, classification="SUCCESS", ultimately_used=True)
+                usage = extract_response_metadata(response)
+                attempt_event(
+                    mc, attempt_no, t0, classification="SUCCESS", result="success",
+                    response_metadata=usage, health_before=health_before,
+                    health_after=health_snapshot(name),
+                )
                 return response, name
 
             except asyncio.TimeoutError:
                 last_error = f"{name} timed out (>{timeout:.0f}s)"
-                attempt_event(mc, attempt_no, t0, classification="TIMEOUT", metadata={"exception_class": "TimeoutError", "diagnostic": last_error})
                 if _health:
                     _health.record_failure(name, latency=timeout, failure_class="TIMEOUT")
                     _health.clear_preferred_for_role(attempt_role, name)
                     _health.record_timeout(name, timeout_cooldown_seconds, sibling_threshold=timeout_sibling_threshold)
                     _health.start_timeout_backoff(name)
+                attempt_event(
+                    mc, attempt_no, t0, classification="TIMEOUT",
+                    metadata={"exception_class": "TimeoutError", "diagnostic": last_error},
+                    timeout_occurred=True, health_before=health_before,
+                    health_after=health_snapshot(name),
+                )
                 timeout_strikes[timeout_scope] = timeout_strikes.get(timeout_scope, 0) + 1
                 provider_timeout_strikes[provider] = provider_timeout_strikes.get(provider, 0) + 1
                 if timeout_strikes[timeout_scope] >= max(1, timeout_sibling_threshold):
@@ -577,10 +672,14 @@ async def invoke_with_failover(
                 is_structured_parse_err = classification in {"MALFORMED_STRUCTURED_OUTPUT", "EMPTY_STRUCTURED_OUTPUT"}
 
                 if is_structured_parse_err and schema is not None:
-                    attempt_event(mc, attempt_no, t0, classification=classification, metadata=metadata, repair_attempted=True, repair_type="same_model_json")
                     if _health:
                         _health.record_malformed_output(name, classification)
                         _health.force_json_mode(name, schema_name)
+                    attempt_event(
+                        mc, attempt_no, t0, classification=classification, metadata=metadata,
+                        health_before=health_before, health_after=health_snapshot(name),
+                        repair_type="same_model_json",
+                    )
                     try:
                         t1 = time.monotonic()
                         response = await invoke_json_mode(llm, current_messages, schema, timeout)
@@ -589,12 +688,24 @@ async def invoke_with_failover(
                             _health.record_success(name, latency=time.monotonic() - t1)
                         if breaker:
                             breaker.record_success()
+                        attempt_event(
+                            mc, attempt_no, t1, classification="SUCCESS", result="success",
+                            response_metadata=extract_response_metadata(response),
+                            purpose_override="structured_repair", repair_number=1,
+                            repair_type="same_model_json", health_before=health_snapshot(name),
+                            health_after=health_snapshot(name),
+                        )
                         return response, name
                     except Exception as repair_exc:
                         if _health:
                             _health.record_structured_repair(name, False)
                         repair_class, repair_meta = classify_provider_error(repair_exc, schema=schema)
-                        attempt_event(mc, attempt_no, t1, classification=repair_class, metadata=repair_meta, repair_attempted=True, repair_type="same_model_json")
+                        attempt_event(
+                            mc, attempt_no, t1, classification=repair_class, metadata=repair_meta,
+                            purpose_override="structured_repair", repair_number=1,
+                            repair_type="same_model_json", health_before=health_snapshot(name),
+                            health_after=health_snapshot(name),
+                        )
                         last_error = f"{name} JSON repair — {repair_meta['diagnostic'][:120]}"
                         continue
 
@@ -603,14 +714,23 @@ async def invoke_with_failover(
                     if _health:
                         _health.record_quota_failure(name, err, cooldown)
                         _health.clear_preferred_for_role(attempt_role, name)
+                    attempt_event(
+                        mc, attempt_no, t0, classification=classification, metadata=metadata,
+                        health_before=health_before, health_after=health_snapshot(name),
+                    )
                     continue
 
                 if request_too_large:
                     oversized_scopes.add(family_scope)
                     if _health:
                         _health.record_failure(name, error_msg=err, reliability_failure=False, failure_class=classification)
+                    attempt_event(
+                        mc, attempt_no, t0, classification=classification, metadata=metadata,
+                        health_before=health_before, health_after=health_snapshot(name),
+                    )
                     compacted_messages = compact_messages_for_retry(current_messages)
                     compact_timeout = min(timeout, max(0.1, deadline - time.monotonic()) if deadline is not None else timeout)
+                    compact_started = time.monotonic()
                     try:
                         if schema is None:
                             compact_response = await hard_timeout(llm.ainvoke(compacted_messages), compact_timeout)
@@ -620,8 +740,22 @@ async def invoke_with_failover(
                             _health.record_success(name, latency=time.monotonic() - t0)
                         if breaker:
                             breaker.record_success()
+                        attempt_event(
+                            mc, attempt_no, compact_started, classification="SUCCESS", result="success",
+                            response_metadata=extract_response_metadata(compact_response),
+                            purpose_override="request_size_retry", repair_number=1,
+                            repair_type="compacted_request", health_before=health_snapshot(name),
+                            health_after=health_snapshot(name),
+                        )
                         return compact_response, name
-                    except Exception:
+                    except Exception as compact_exc:
+                        compact_class, compact_meta = classify_provider_error(compact_exc, schema=schema)
+                        attempt_event(
+                            mc, attempt_no, compact_started, classification=compact_class,
+                            metadata=compact_meta, purpose_override="request_size_retry",
+                            repair_number=1, repair_type="compacted_request",
+                            health_before=health_snapshot(name), health_after=health_snapshot(name),
+                        )
                         pass
                     continue
 
@@ -629,13 +763,24 @@ async def invoke_with_failover(
                     if _health:
                         _health.record_failure(name, error_msg=err, failure_class=classification)
                         _health.force_json_mode(name, schema_name)
-                    attempt_event(mc, attempt_no, t0, classification=classification, metadata=metadata, repair_attempted=True, repair_type="json_mode")
+                    attempt_event(
+                        mc, attempt_no, t0, classification=classification, metadata=metadata,
+                        health_before=health_before, health_after=health_snapshot(name),
+                        repair_type="json_mode",
+                    )
                     try:
                         response = await invoke_json_mode(llm, current_messages, schema, timeout)
                         if _health:
                             _health.record_success(name, latency=time.monotonic() - t0)
                         if breaker:
                             breaker.record_success()
+                        attempt_event(
+                            mc, attempt_no, t0, classification="SUCCESS", result="success",
+                            response_metadata=extract_response_metadata(response),
+                            purpose_override="structured_repair", repair_number=1,
+                            repair_type="json_mode", health_before=health_snapshot(name),
+                            health_after=health_snapshot(name),
+                        )
                         return response, name
                     except Exception as json_exc:
                         last_error = f"{name} JSON-mode — {str(json_exc)[:120]}"
@@ -643,9 +788,12 @@ async def invoke_with_failover(
 
                 if _health:
                     _health.record_failure(name, failure_class=classification)
-                    if classification in {"TRANSPORT_ERROR", "HTTP_ERROR", "UNKNOWN", "TIMEOUT", "QUOTA", "RATE_LIMIT"}:
+                    if classification in {"TRANSPORT_ERROR", "HTTP_ERROR", "AUTHENTICATION", "MODEL_NOT_FOUND", "UNKNOWN", "TIMEOUT", "QUOTA", "RATE_LIMIT"}:
                         _health.clear_preferred_for_role(attempt_role, name)
-                attempt_event(mc, attempt_no, t0, classification=classification, metadata=metadata)
+                attempt_event(
+                    mc, attempt_no, t0, classification=classification, metadata=metadata,
+                    health_before=health_before, health_after=health_snapshot(name),
+                )
 
         if budget_exhausted:
             break
