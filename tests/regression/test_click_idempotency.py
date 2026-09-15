@@ -298,6 +298,70 @@ async def test_link_keeps_direct_navigation_fallback(monkeypatch):
     assert result.strategy == "direct_navigate"
 
 
+async def test_new_popup_stops_replay_safe_offer_click_waterfall(monkeypatch):
+    """Opening a survey tab is an observable effect and must stop click replay."""
+    calls: list[str] = []
+
+    class Context:
+        def __init__(self):
+            self.pages = []
+
+    class Page:
+        def __init__(self, context, url):
+            self.context = context
+            self.url = url
+
+        async def wait_for_load_state(self, *args, **kwargs):
+            return None
+
+    context = Context()
+    dashboard = Page(context, "https://panel.test/dashboard")
+    context.pages.append(dashboard)
+
+    async def fingerprint(page):
+        return _fp(page.url)
+
+    async def state(page, x, y, timeout=2.0, element_id=None):
+        return {
+            "found": True,
+            "exactTarget": True,
+            "interactionKind": "control",
+            "signals": [{"key": "target", "classList": "survey-offer"}],
+        }
+
+    async def native(*args, **kwargs):
+        calls.append("native")
+        context.pages.append(Page(context, "https://survey.test/question/1"))
+        return True
+
+    async def should_not_run(*args, **kwargs):
+        calls.append("fallback")
+        return True
+
+    monkeypatch.setattr(cdp_click, "_capture_page_fingerprint", fingerprint)
+    monkeypatch.setattr(cdp_click, "_capture_element_state", state)
+    monkeypatch.setattr(cdp_click, "_strategy_cdp_mouse_event", native)
+    monkeypatch.setattr(cdp_click, "_strategy_js_click", should_not_run)
+    monkeypatch.setattr(cdp_click, "_strategy_direct_navigate", should_not_run)
+    monkeypatch.setattr(cdp_click, "_strategy_playwright_click", should_not_run)
+
+    result = await cdp_click.resilient_click(
+        dashboard,
+        100,
+        200,
+        settle_ms=0,
+        element_id="e1",
+        replay_safe=True,
+    )
+
+    assert calls == ["native"]
+    assert result.success is True
+    assert result.verified is True
+    assert result.navigation is True
+    assert result.attempts == 1
+    assert "popup_opened" in result.strategy
+
+
 async def test_unverified_dispatch_stays_pending_in_action_journal(monkeypatch):
     async def click_once(**kwargs):
         return {

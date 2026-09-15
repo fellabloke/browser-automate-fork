@@ -11,6 +11,7 @@ from agent_first_browse.verification.overwatch import _action_loop_signature, _l
 from agent_first_browse.cognition.stagnation import detect_stagnation
 from agent_first_browse.survey.context import (
     blocking_popup_action_id,
+    failed_action_element_ids,
     build_survey_handoff,
     captcha_field_state,
     has_recent_survey_progress,
@@ -34,6 +35,12 @@ def test_survey_failure_kind_detects_provider_exit_states():
     assert survey_failure_kind("Question 4 of 20") == ""
     assert survey_failure_kind(
         "Congratulations, you have qualified - be open & honest. If disqualified, return later."
+    ) == ""
+    assert survey_failure_kind(
+        "Have any websites failed to load for you during the last month? Yes No"
+    ) == ""
+    assert survey_failure_kind(
+        "If you did not qualify for a previous survey, what did you do next?"
     ) == ""
 
 
@@ -203,6 +210,20 @@ def test_popup_first_gate_redirects_a_dashboard_offer_to_close():
     assert survey_gate_violation(
         {"verb": "click", "element_id": "e2"}, selector_map
     ) == ""
+
+
+def test_failed_popup_control_is_quarantined_instead_of_replayed():
+    selector_map = {
+        "e13": {"text": "£0.27 / 1 minute", "kind": "button", "in_modal": False},
+        "e33": {"text": "×", "kind": "button", "in_modal": True},
+    }
+    history = [{
+        "element_id": "e33",
+        "action_outcome": "→ FAILED [no_effect]",
+        "outcome": "NO_STATE_CHANGE",
+    }]
+    failed = failed_action_element_ids(history)
+    assert blocking_popup_action_id(selector_map, excluded_ids=failed) == ""
 
 
 def test_qmee_snap_popup_prefers_acknowledge_button_over_dashboard():

@@ -7,13 +7,17 @@ import time
 
 from agent_first_browse.agent import graph as brain_graph
 from agent_first_browse.agent.state import BrainState
-from agent_first_browse.agent.routing import route_to_worker
+from agent_first_browse.agent.routing import route_to_worker, verdict_router
 from agent_first_browse.survey.context import (
+    requested_provider_index,
     should_rotate_survey_provider,
+    survey_persisted_cognition_enabled,
     survey_provider_urls,
     survey_semantic_page_identity,
     survey_stuck_watch_updates,
 )
+from agent_first_browse.survey.outcomes import SurveyOutcomeStore
+from agent_first_browse.actions.tools import login_evidence_vote
 
 
 def test_provider_urls_are_ordered_and_deduplicated():
@@ -24,6 +28,107 @@ def test_provider_urls_are_ordered_and_deduplicated():
         "https://www.qmee.com/en-gb/surveys",
         "https://fallback.test/surveys",
     ]
+
+
+def test_default_provider_pool_excludes_qmee():
+    assert all("qmee.com" not in url.lower() for url in survey_provider_urls(""))
+
+
+def test_named_surveystreak_instruction_overrides_provider_learning():
+    urls = [
+        "https://www.surveystreak.com/?page=dashboard",
+        "https://surveys.gobranded.com/members",
+    ]
+
+    assert requested_provider_index(
+        "Navigate to SurveyStreak and complete a survey",
+        urls,
+    ) == 0
+
+
+def test_login_evidence_requires_a_real_auth_vote_not_a_dashboard_sign_in_link():
+    assert login_evidence_vote(
+        has_credential_control=True, has_auth_form=False, auth_route=False,
+    ) == (False, 1)
+    assert login_evidence_vote(
+        has_credential_control=True, has_auth_form=False, auth_route=True,
+    ) == (True, 2)
+    assert login_evidence_vote(
+        has_credential_control=False, has_auth_form=True, auth_route=False,
+    ) == (True, 2)
+
+
+def test_provider_learning_does_not_make_failed_provider_the_startup_default(tmp_path):
+    store = SurveyOutcomeStore(tmp_path / "outcomes.json")
+    for _ in range(230):
+        store.record(
+            panel_url="https://www.qmee.com/en-gb/surveys",
+            result="provider_rotated:entry_step_limit",
+            elapsed_seconds=130,
+        )
+    for _ in range(20):
+        store.record(
+            panel_url="https://surveys.gobranded.com/members",
+            result="provider_rotated:dashboard_navigation_stall",
+            elapsed_seconds=90,
+        )
+
+    urls = [
+        "https://www.qmee.com/en-gb/surveys",
+        "https://surveys.gobranded.com/members",
+    ]
+
+    assert store.choose_index(urls) == 0
+
+
+def test_provider_learning_prefers_verified_entry_over_pre_entry_abandonments(tmp_path):
+    store = SurveyOutcomeStore(tmp_path / "outcomes.json")
+    for _ in range(20):
+        store.record(
+            panel_url="https://surveys.gobranded.com/members",
+            result="provider_rotated:dashboard_navigation_stall",
+            elapsed_seconds=90,
+        )
+    store.record(
+        panel_url="https://www.surveystreak.com/?page=dashboard",
+        result="screened_out:qualification",
+        elapsed_seconds=180,
+        survey_url="https://partner.example/survey/1",
+        questions=3,
+    )
+
+    urls = [
+        "https://surveys.gobranded.com/members",
+        "https://www.surveystreak.com/?page=dashboard",
+    ]
+
+    assert store.choose_index(urls) == 1
+
+
+def test_fresh_survey_cognition_ignores_persisted_provider_outcomes(tmp_path):
+    store = SurveyOutcomeStore(tmp_path / "outcomes.json")
+    for _ in range(3):
+        store.record(
+            panel_url="https://surveys.gobranded.com/members",
+            result="completed:historical-run",
+            elapsed_seconds=60,
+            survey_url="https://partner.example/survey",
+            questions=20,
+        )
+
+    urls = [
+        "https://www.surveystreak.com/?page=dashboard",
+        "https://surveys.gobranded.com/members",
+    ]
+
+    assert store.choose_index(urls, use_persisted_history=False) == 0
+
+
+def test_persisted_survey_cognition_is_opt_in(monkeypatch):
+    monkeypatch.delenv("SURVEY_PERSISTED_COGNITION_ENABLED", raising=False)
+    assert survey_persisted_cognition_enabled() is False
+    monkeypatch.setenv("SURVEY_PERSISTED_COGNITION_ENABLED", "true")
+    assert survey_persisted_cognition_enabled() is True
 
 
 def test_provider_rotates_only_after_committed_step_limit(monkeypatch):
@@ -118,6 +223,35 @@ def test_stuck_timeout_requires_unchanged_semantic_page_state(monkeypatch):
     assert form_churn["survey_stuck_since"] == 1000.0
 
 
+def test_stuck_timeout_excludes_model_wait_cumulatively(monkeypatch):
+    monkeypatch.setenv("SURVEY_STUCK_TIMEOUT_SECONDS", "180")
+    identity = survey_semantic_page_identity(
+        "https://survey.test/q", "fingerprint-one"
+    )
+    first = survey_stuck_watch_updates(
+        {
+            "survey_stuck_page_identity": identity,
+            "survey_stuck_since": 1000.0,
+            "survey_model_wait_seconds": 100.0,
+        },
+        current_url="https://survey.test/q",
+        page_fingerprint="fingerprint-one",
+        active=True,
+        now=1180.0,
+    )
+    second = survey_stuck_watch_updates(
+        {**first, "survey_model_wait_seconds": 100.0},
+        current_url="https://survey.test/q",
+        page_fingerprint="fingerprint-one",
+        active=True,
+        now=1280.0,
+    )
+
+    assert first["survey_stuck_since"] == 1100.0
+    assert second["survey_stuck_since"] == 1200.0
+    assert second["survey_stuck_timed_out"] is False
+
+
 def test_continuous_router_never_finalizes_after_recovery_cap():
     assert route_to_worker({
         "continuous_survey_mode": True,
@@ -127,6 +261,21 @@ def test_continuous_router_never_finalizes_after_recovery_cap():
         "recovery_count": 20,
         "plan_steps": [],
     }) == "recovery"
+
+
+def test_continuous_run_guard_routes_back_to_recovery_instead_of_finalize():
+    state = {
+        "continuous_survey_mode": True,
+        "survey_run_liveness": {
+            "exhausted": True,
+            "exhaustion_reason": "RUN_LIVENESS_EXHAUSTED",
+        },
+        "survey_liveness": {},
+        "overwatch_verdict": "rollback",
+    }
+
+    assert route_to_worker(state) == "recovery"
+    assert verdict_router(state) == "recovery"
 
 
 def test_verified_answer_commit_starts_provider_question_and_resets_clock(monkeypatch):

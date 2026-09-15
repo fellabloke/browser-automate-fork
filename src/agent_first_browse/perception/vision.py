@@ -224,7 +224,12 @@ Your job is an observer diagnosis, not a guess:
    an overlay/popup is covering the target, whether the goal is visually already
    done (a confirmation/toast/cart badge), or whether the layout means the target
    is elsewhere.
-8. If the screenshot does NOT change the plan, return action_type='none' — do not
+8. Use action_type='wait' ONLY when the screenshot clearly shows an active loading
+   state (spinner/progress/navigation settlement) and no visible control can
+   advance the page. If a visible Next, Continue, Submit, answer, radio, or
+   custom-styled progress control is present, never return wait: return click with
+   its element_id, or exact viewport coordinates when it is absent from the map.
+9. If the screenshot does NOT change the plan, return action_type='none' — do not
    invent work. Be decisive and ground every claim in what is visibly on screen.
 """
 
@@ -509,4 +514,8 @@ def apply_vision_verdict(proposed: dict, verdict: VisionVerdict) -> tuple[dict, 
         f"Diagnosis: {verdict.blockage[:120]}. Next: {verdict.next_step[:120]}"
     )
     proposed["vision_used"] = True
+    # Preserve the initial visual confidence for the execution boundary.  A
+    # follow-up coordinate validator may be unavailable because the model
+    # budget is exhausted; that is different from an explicit mismatch.
+    proposed["vision_confidence"] = float(verdict.confidence)
     return proposed, True

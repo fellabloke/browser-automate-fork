@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import random
 import time
@@ -79,6 +80,57 @@ def _is_validation_rejection(text: str) -> bool:
         "problem", "invalid", "required", "please enter", "please select",
         "not accepted", "please correct", "must be", "validation error",
     ))
+
+
+def _live_page_ids(page: Page) -> set[int]:
+    """Return current live browser-target identities without adopting a page."""
+    try:
+        pages = list(page.context.pages)
+    except Exception:
+        return set()
+    live: set[int] = set()
+    for candidate in pages:
+        try:
+            if candidate.is_closed():
+                continue
+        except Exception:
+            pass
+        live.add(id(candidate))
+    return live
+
+
+def _popup_opened_result(
+    *,
+    strategy_name: str,
+    attempt: int,
+    new_page_count: int,
+    element_id: str | None,
+    pre_url: str,
+    delayed: bool = False,
+) -> ClickResult:
+    """Report a new browser target as verified navigation without adopting it."""
+    logger.info(
+        "CLICK_EFFECT_EVENT %s",
+        json.dumps({
+            "event": "click_opened_new_page",
+            "strategy": strategy_name,
+            "attempt": attempt,
+            "new_page_count": new_page_count,
+            "element_id": element_id or "",
+            "replay_suppressed": True,
+        }, separators=(",", ":")),
+    )
+    timing = "delayed_" if delayed else ""
+    return ClickResult(
+        success=True,
+        strategy=f"{strategy_name}+{timing}popup_opened",
+        navigation=True,
+        dom_changed=False,
+        attempts=attempt,
+        pre_url=pre_url,
+        post_url=pre_url,
+        dispatched=True,
+    )
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -693,6 +745,7 @@ async def resilient_click(
     # Capture pre-click state
     pre_fp = await _capture_page_fingerprint(page)
     pre_url = pre_fp.get("url", "")
+    pre_page_ids = _live_page_ids(page)
 
     # Capture element state BEFORE clicking (for toggleable controls)
     pre_element_state = await _capture_element_state(
@@ -775,6 +828,16 @@ async def resilient_click(
             await page.wait_for_load_state("domcontentloaded", timeout=3000)
         except Exception:
             pass  # Page might not need full load for the click to have effect
+
+        new_page_count = len(_live_page_ids(page) - pre_page_ids)
+        if pre_page_ids and new_page_count:
+            return _popup_opened_result(
+                strategy_name=strategy_name,
+                attempt=attempt + 1,
+                new_page_count=new_page_count,
+                element_id=element_id,
+                pre_url=pre_url,
+            )
         
         # Capture post-click state
         post_fp = await _capture_page_fingerprint(page)
@@ -868,6 +931,16 @@ async def resilient_click(
         remaining_settle_ms = max(0, settle_ms - fast_settle_ms)
         if remaining_settle_ms:
             await asyncio.sleep(remaining_settle_ms / 1000.0)
+            new_page_count = len(_live_page_ids(page) - pre_page_ids)
+            if pre_page_ids and new_page_count:
+                return _popup_opened_result(
+                    strategy_name=strategy_name,
+                    attempt=attempt + 1,
+                    new_page_count=new_page_count,
+                    element_id=element_id,
+                    pre_url=pre_url,
+                    delayed=True,
+                )
             delayed_fp = await _capture_page_fingerprint(page)
             delayed_url = delayed_fp.get("url", "")
             delayed_navigated = bool(

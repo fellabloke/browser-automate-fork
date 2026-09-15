@@ -27,7 +27,8 @@ agent.sh / Start-Agent.ps1 / agent-browse
 ### Agent, state, and persistence
 
 `agent_first_browse.agent.graph` owns graph construction, node orchestration,
-conditional edges, bounded recovery, and completion handling.
+bounded per-attempt recovery, continuous-session continuation, and completion
+handling.
 `agent_first_browse.agent.state` owns typed orchestration state.
 `agent_first_browse.persistence` owns checkpoint retention and state
 persistence.
@@ -96,17 +97,71 @@ database, and promotion-only observability.
 
 `agent_first_browse.survey.liveness` owns the monotonic survey-attempt and
 run-level liveness policy. Typed controller state is carried by `BrainState`;
-the graph consumes decision, recovery, rollback, model, and wall-clock budgets.
-Only Overwatch-verified logical transitions or terminal survey evidence reset
-attempt budgets. Exhaustion converges on `SURVEY_ATTEMPT_EXHAUSTED`, after which
-the only permitted proposal is the guarded `abandon_survey` return to the known
-provider boundary. Overwatch independently rejects stale, abandoned, or
-exhausted-attempt proposals. Failed offer identities are provider-scoped and
-suppressed for the remainder of the run; run-level limits bound repeated failed
-surveys and provider returns.
+the graph consumes decision, recovery, rollback, model, and wall-clock budgets
+per attempt. Only Overwatch-verified logical transitions or terminal survey
+evidence reset attempt budgets. Repeated actions/layouts first drive a bounded
+change of tactic through retry, visual diagnosis, recovery, and rollback;
+verified progress can never be reclassified as a state cycle. Fresh perception
+after a navigation runs before stale dwell-time evaluation, so a newly loaded
+question is observed before any boundary decision. Wall-clock breakers also
+respect the minimum deliberation-cycle floor. Exhausting a cheap DOM-settling
+hold exposes the state to model/vision recovery rather than authorizing survey
+abandonment. Attempt exhaustion converges on
+`SURVEY_ATTEMPT_EXHAUSTED`, after which the only permitted proposal is the
+guarded `abandon_survey` return to a known provider boundary. Overwatch
+independently rejects stale, abandoned, or exhausted-attempt proposals. Failed
+offer identities are grounded from the current selector snapshot and bound to
+the existing dashboard attempt before Overwatch dispatches the click. A
+verified no-effect selection quarantines that provider-scoped fingerprint
+immediately, so the next perception can select another eligible card without
+leaving the dashboard; a verified entry preserves the same attempt identity.
+Dashboard stall accounting counts failed grounded offer actions, not passive
+perception turns. A successful click with verified DOM change remains eligible
+and is labelled as entry settling until fresh perception proves survey entry.
+Blank external pages require repeated observations and a wall-clock load grace
+before they can be labelled `load_failed`.
+Failed identities remain suppressed for the remainder of the run. In
+continuous mode, run-level limits are rolling anti-hot-loop windows:
+when one trips, counters reset for a fresh window, failed-offer history and
+completion accounting remain, and the session continues rather than finalizing.
 Provider authentication is an entry boundary, not a survey recovery tactic:
-an observed login form rotates to a differently hosted configured provider, or
-terminates the run when no authenticated alternative exists.
+an observed login form rotates to a differently hosted configured provider. A
+continuous run must not turn ordinary liveness, model, provider, or retry
+exhaustion into autonomous finalization; explicit cancellation is the normal
+stop mechanism. An unrecoverable safety boundary may still stop effects rather
+than inventing a browser state. Provider outcome learning must not treat
+historical abandonment as success: until a provider has a verified completion,
+startup follows configured order and failure rotation excludes the current
+provider. A provider that repeatedly fails before entering a survey is scored
+below a provider with verified entry or screen-out evidence; dashboard failure
+and survey-stage outcomes are separate signals. Explicit user instructions
+naming a configured provider by brand, such as “SurveyStreak”, take precedence
+over learned ranking. Survey vision may use one bounded correction-level coordinate
+validation after its primary visual consult; that safety check must not consume
+the only primary vision budget and abandon the survey before dispatch. If the
+secondary check is unavailable because of timeout, throttling, or model-budget
+exhaustion, a high-confidence screenshot coordinate remains an explicit
+deferred-validation action. Overwatch bounds the coordinate and commits the
+click; only an explicit visual mismatch discards it.
+Authentication walls are recorded as run-scoped normalized provider-host
+failures in BrainState. All previously rejected providers are excluded from
+rotation, and once the configured provider set is exhausted the run enters an
+actionable authentication boundary instead of bouncing between login pages.
+A standalone dashboard sign-in link is not sufficient evidence of an
+authentication wall: an actual credential form/auth route is required, and
+fresh survey runs do not inherit cognitive steering from prior runs. Provider
+outcome history, SkillMemory workflows, and survey recipe replay are disabled
+for continuous runs by default and require the explicit
+`SURVEY_PERSISTED_COGNITION_ENABLED=true` opt-in. `BrainState.history`, failed
+offer/liveness state, and intent-journal protection remain run-local bounded
+control state. Campaign logs, checkpoints, and model-health telemetry are
+durable diagnostics/infrastructure; they are not prompt memory and must not
+silently bias a new run. `actions.tools.set_page()` also clears page-scoped
+selector, crash, and discovery caches when a browser run starts.
+grounded visible survey offers take precedence over an ambiguous login-link
+signal.
+The default provider pool intentionally excludes Qmee; Qmee-specific recovery
+helpers remain compatibility code for explicit legacy configurations only.
 
 ## Promotion boundary
 
@@ -157,7 +212,15 @@ surfaces point inward to canonical packages.
 - Workers propose actions; Overwatch verifies and commits them; actions/browser
   modules perform effects; fresh perception records outcomes.
 - DOM/accessibility evidence is the default; vision is an ambiguity escalation.
-- Verified progress is sticky and recovery loops remain bounded.
+- Verified progress is sticky and individual attempt recovery loops remain
+  bounded; continuous sessions reopen rolling run windows after guard trips.
+- Continuous survey sessions are indefinite by default and continue through
+  provider rotation, attempt abandonment, model/provider recovery, and rolling
+  liveness windows until explicit user cancellation or an unrecoverable safety
+  boundary.
+- Cognitive reset is a deliberate boundary: durable audit data is retained,
+  while stale learned workflows and provider preferences are excluded from a
+  fresh continuous run unless explicitly enabled and evaluated.
 - Intent-journal and duplicate-action protection remain around uncertain effects.
 - Same-model structured repair precedes unnecessary sibling/provider failover.
 - Structural changes do not increase model/provider call fan-out or weaken safety.

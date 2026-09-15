@@ -77,8 +77,11 @@ def route_to_worker(state: dict[str, Any]) -> str:
     if hasattr(run_liveness, "model_dump"):
         run_liveness = run_liveness.model_dump(mode="json")
     if state.get("continuous_survey_mode") and run_liveness.get("exhausted"):
-        logger.error("SURVEY_RUN_LIVENESS_EXHAUSTED reason=%s", run_liveness.get("exhaustion_reason"))
-        return "finalize"
+        logger.warning(
+            "SURVEY_RUN_LIVENESS_WINDOW_EXHAUSTED reason=%s -> recovery",
+            run_liveness.get("exhaustion_reason"),
+        )
+        return "recovery"
     if state.get("continuous_survey_mode") and liveness.get("exhausted"):
         logger.warning(
             "SURVEY_ATTEMPT_EXHAUSTED reason=%s -> survey_fallback",
@@ -227,7 +230,7 @@ def verdict_router(state: dict[str, Any]) -> str:
     if hasattr(run_liveness, "model_dump"):
         run_liveness = run_liveness.model_dump(mode="json")
     if state.get("continuous_survey_mode") and run_liveness.get("exhausted"):
-        return "finalize"
+        return "recovery"
     if state.get("continuous_survey_mode") and liveness.get("exhausted"):
         if (state.get("proposed_action") or {}).get("liveness_fallback") and verdict == "pass":
             return "commit"
@@ -244,6 +247,9 @@ def verdict_router(state: dict[str, Any]) -> str:
     elif verdict == "rollback":
         return "rollback"
     elif verdict == "escalate":
+        if state.get("continuous_survey_mode"):
+            logger.warning("🔀 Continuous survey escalation → recovery")
+            return "recovery"
         return "finalize"
     else:
         logger.warning("🔀 Unknown verdict '%s' — defaulting to commit", verdict)

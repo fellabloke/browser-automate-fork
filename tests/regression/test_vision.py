@@ -35,6 +35,7 @@ from agent_first_browse.perception.vision import (
     consult_vision,
     should_consult_vision,
 )
+from agent_first_browse.workers.decision import apply_coordinate_validation_result
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  Trigger logic — the thinker decides when to open its eyes
@@ -170,6 +171,40 @@ def test_drag_verdict_can_use_grounded_destination_id():
     assert out["element_id"] == "e11"
     assert out["target_element_id"] == "e12"
     assert out["target_x"] is None and out["target_y"] is None
+
+
+def test_unavailable_coordinate_validation_preserves_high_confidence_target():
+    """A validator budget failure must not silently erase a visual click."""
+    action = {
+        "verb": "click", "element_id": None, "x": 496.0, "y": 476.0,
+        "vision_coords": True, "vision_confidence": 0.95,
+    }
+
+    out, should_execute = apply_coordinate_validation_result(
+        action,
+        [(False, "validation error: MODEL_BUDGET_EXHAUSTED")],
+    )
+
+    assert should_execute is True
+    assert (out["x"], out["y"]) == (496.0, 476.0)
+    assert out["coord_validation_deferred"] is True
+    assert out["vision_coords"] is True
+
+
+def test_coordinate_validation_mismatch_still_drops_target():
+    action = {
+        "verb": "click", "element_id": None, "x": 496.0, "y": 476.0,
+        "vision_coords": True, "vision_confidence": 0.95,
+    }
+
+    out, should_execute = apply_coordinate_validation_result(
+        action,
+        [(False, "mismatch: found a decorative image")],
+    )
+
+    assert should_execute is False
+    assert out["x"] is None and out["y"] is None
+    assert out["vision_coords"] is False
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

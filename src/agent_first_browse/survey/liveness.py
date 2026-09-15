@@ -3,6 +3,10 @@
 The controller is deliberately pure: callers pass the BrainState-owned models
 in and persist the returned copies. Browser text can contribute only to the
 logical fingerprint; it cannot declare progress or reset a budget.
+
+Attempt budgets are hard and bounded. Continuous-session run guards are
+rolling windows: the graph may reopen them after recording a diagnostic while
+retaining failed-offer history and completion accounting.
 """
 
 from __future__ import annotations
@@ -50,11 +54,13 @@ class SurveyLivenessConfig(BaseModel):
     max_no_progress_cycles: int = 6
     max_state_dwell_seconds: float = 60.0
     max_text_calls_per_state: int = 2
-    max_correction_calls_per_state: int = 1
-    max_vision_calls_per_state: int = 1
-    max_model_calls_per_state: int = 3
+    max_correction_calls_per_state: int = 2
+    max_vision_calls_per_state: int = 2
+    max_model_calls_per_state: int = 6
+    max_model_calls_before_progress: int = 6
     max_recoveries_without_progress: int = 2
-    max_rollbacks_without_progress: int = 1
+    max_rollbacks_without_progress: int = 3
+    min_cycles_before_loop_exhaustion: int = 4
     hard_max_cycles_without_progress: int = 8
     hard_max_seconds_without_progress: float = 90.0
     max_consecutive_exhausted_surveys: int = 3
@@ -70,11 +76,15 @@ class SurveyLivenessConfig(BaseModel):
             max_no_progress_cycles=_int_env("SURVEY_MAX_NO_PROGRESS_CYCLES", 6),
             max_state_dwell_seconds=_float_env("SURVEY_MAX_STATE_DWELL_SECONDS", 60.0),
             max_text_calls_per_state=_int_env("SURVEY_MAX_TEXT_CALLS_PER_STATE", 2),
-            max_correction_calls_per_state=_int_env("SURVEY_MAX_CORRECTION_CALLS_PER_STATE", 1),
-            max_vision_calls_per_state=_int_env("SURVEY_MAX_VISION_CALLS_PER_STATE", 1),
-            max_model_calls_per_state=_int_env("SURVEY_MAX_MODEL_CALLS_PER_STATE", 3),
+            max_correction_calls_per_state=_int_env("SURVEY_MAX_CORRECTION_CALLS_PER_STATE", 2),
+            max_vision_calls_per_state=_int_env("SURVEY_MAX_VISION_CALLS_PER_STATE", 2),
+            max_model_calls_per_state=_int_env("SURVEY_MAX_MODEL_CALLS_PER_STATE", 6),
+            max_model_calls_before_progress=_int_env("SURVEY_MAX_ENTRY_MODEL_CALLS", 6),
             max_recoveries_without_progress=_int_env("SURVEY_MAX_RECOVERIES_WITHOUT_PROGRESS", 2),
-            max_rollbacks_without_progress=_int_env("SURVEY_MAX_ROLLBACKS_WITHOUT_PROGRESS", 1),
+            max_rollbacks_without_progress=_int_env("SURVEY_MAX_ROLLBACKS_WITHOUT_PROGRESS", 3),
+            min_cycles_before_loop_exhaustion=_int_env(
+                "SURVEY_MIN_CYCLES_BEFORE_LOOP_EXHAUSTION", 4
+            ),
             hard_max_cycles_without_progress=_int_env("SURVEY_HARD_MAX_NO_PROGRESS_CYCLES", 8),
             hard_max_seconds_without_progress=_float_env("SURVEY_HARD_MAX_NO_PROGRESS_SECONDS", 90.0),
             max_consecutive_exhausted_surveys=_int_env("SURVEY_RUN_MAX_CONSECUTIVE_EXHAUSTED", 3),
@@ -120,6 +130,7 @@ class SurveyLivenessState(BaseModel):
     correction_calls_since_progress: int = 0
     vision_calls_since_progress: int = 0
     total_model_calls_since_progress: int = 0
+    verified_progress_observed: bool = False
     recovery_attempts_since_progress: int = 0
     rollbacks_since_progress: int = 0
     held_action_signatures: dict[str, int] = Field(default_factory=dict)
@@ -219,6 +230,20 @@ class SurveyLivenessController:
     def _copy(state: SurveyLivenessState) -> SurveyLivenessState:
         return state.model_copy(deep=True)
 
+    def exclude_external_wait(
+        self, state: SurveyLivenessState, *, seconds: float
+    ) -> SurveyLivenessState:
+        """Exclude measured model/provider latency from browser-stall clocks."""
+        waited = max(0.0, float(seconds or 0.0))
+        if waited <= 0 or state.exhausted:
+            return state
+        updated = self._copy(state)
+        if updated.last_verified_progress_at > 0:
+            updated.last_verified_progress_at += waited
+        if updated.state_entered_at > 0:
+            updated.state_entered_at += waited
+        return updated
+
     def start_attempt(
         self,
         run: SurveyRunLivenessState,
@@ -243,6 +268,33 @@ class SurveyLivenessController:
             state_entered_at=now,
         )
         return attempt, self._check_run(updated_run, now)
+
+    def bind_offer(
+        self,
+        state: SurveyLivenessState,
+        run: SurveyRunLivenessState,
+        *,
+        provider: str,
+        offer_fingerprint: str,
+    ) -> tuple[SurveyLivenessState, SurveyRunLivenessState]:
+        """Bind a grounded dashboard offer without creating a second attempt.
+
+        Offer selection is part of the existing dashboard attempt. Binding it
+        before execution lets a failed or unverified click be quarantined when
+        that attempt is abandoned, while retaining one stable attempt identity.
+        """
+        normalized_offer = str(offer_fingerprint or "").strip()
+        if not normalized_offer or state.exhausted or state.abandoned:
+            return state, run
+        updated = self._copy(state)
+        updated_run = run.model_copy(deep=True)
+        updated.provider = _normalized_provider(provider) or updated.provider
+        updated.survey_offer_id = normalized_offer
+        if normalized_offer not in updated_run.attempted_survey_fingerprints:
+            updated_run.attempted_survey_fingerprints = (
+                [*updated_run.attempted_survey_fingerprints, normalized_offer]
+            )[-64:]
+        return updated, updated_run
 
     def exhaust(
         self,
@@ -274,16 +326,11 @@ class SurveyLivenessController:
         updated.logical_state_id = logical_state_id
         updated.snapshot_revision = snapshot_revision or updated.snapshot_revision
         if verified_progress:
-            progress_history = (
-                [*updated.state_history, *([logical_state_id] if logical_state_id else [])]
-            )[-self.config.state_history_limit:]
-            if self._has_repeated_state_cycle(progress_history):
-                updated.state_history = progress_history
-                return self.exhaust(updated, ExhaustionReason.STATE_CYCLE, now=now)
             updated.last_verified_progress_step = (
                 int(step) if step is not None else updated.last_verified_progress_step + 1
             )
             updated.last_verified_progress_at = now
+            updated.verified_progress_observed = True
             updated.no_progress_cycles = 0
             updated.same_state_cycles = 0
             updated.text_calls_since_progress = 0
@@ -294,7 +341,11 @@ class SurveyLivenessController:
             updated.rollbacks_since_progress = 0
             updated.held_action_signatures = {}
             updated.outcome_history = []
-            updated.state_history = progress_history
+            # A verifier-confirmed question/stage transition outranks shape
+            # recurrence. Survey engines legitimately reuse or alternate a
+            # small set of templates, so prior layouts cannot turn verified
+            # forward progress into a loop diagnosis.
+            updated.state_history = [logical_state_id] if logical_state_id else []
             updated.state_entered_at = now
             updated.tactic_index = 0
             return updated
@@ -307,10 +358,14 @@ class SurveyLivenessController:
             updated.state_history = [*updated.state_history, logical_state_id][
                 -self.config.state_history_limit:
             ]
-        if self._has_repeated_state_cycle(updated.state_history):
+        if (
+            updated.tactic_index >= self.config.min_cycles_before_loop_exhaustion
+            and self._has_repeated_state_cycle(updated.state_history)
+        ):
             return self.exhaust(updated, ExhaustionReason.STATE_CYCLE, now=now)
         if (
-            logical_state_id
+            updated.tactic_index >= self.config.min_cycles_before_loop_exhaustion
+            and logical_state_id
             and updated.state_entered_at > 0
             and now - updated.state_entered_at >= self.config.max_state_dwell_seconds
         ):
@@ -326,6 +381,7 @@ class SurveyLivenessController:
         updated = self._copy(state)
         updated.last_verified_progress_step = int(step)
         updated.last_verified_progress_at = now
+        updated.verified_progress_observed = True
         updated.no_progress_cycles = 0
         updated.same_state_cycles = 0
         updated.text_calls_since_progress = 0
@@ -394,7 +450,10 @@ class SurveyLivenessController:
             updated.held_action_signatures[signature] = (
                 int(updated.held_action_signatures.get(signature, 0)) + 1
             )
-            if updated.held_action_signatures[signature] >= 2:
+            if (
+                updated.held_action_signatures[signature] >= 2
+                and updated.tactic_index >= self.config.min_cycles_before_loop_exhaustion
+            ):
                 reason = (
                     ExhaustionReason.VERIFICATION_LOOP
                     if "VERIFICATION" in normalized_outcome
@@ -409,6 +468,7 @@ class SurveyLivenessController:
             if (
                 normalized_outcome in loop_outcomes
                 and updated.outcome_history.count(normalized_outcome) >= 3
+                and updated.tactic_index >= self.config.min_cycles_before_loop_exhaustion
             ):
                 return self.exhaust(updated, ExhaustionReason.VERIFICATION_LOOP, now=now)
         return self._check_hard_time(updated, now)
@@ -484,11 +544,19 @@ class SurveyLivenessController:
         next_correction = updated.correction_calls_since_progress + (kind == "correction")
         next_vision = updated.vision_calls_since_progress + (kind == "vision")
         next_total = updated.total_model_calls_since_progress + 1
+        model_call_limit = (
+            self.config.max_model_calls_per_state
+            if updated.verified_progress_observed
+            else max(
+                self.config.max_model_calls_per_state,
+                self.config.max_model_calls_before_progress,
+            )
+        )
         over_budget = (
             next_text > self.config.max_text_calls_per_state
             or next_correction > self.config.max_correction_calls_per_state
             or next_vision > self.config.max_vision_calls_per_state
-            or next_total > self.config.max_model_calls_per_state
+            or next_total > model_call_limit
         )
         if over_budget:
             updated = self.exhaust(updated, ExhaustionReason.MODEL_BUDGET_EXHAUSTED)
@@ -531,6 +599,34 @@ class SurveyLivenessController:
                 updated_run.failed_offers = updated_run.failed_offers[-64:]
         return updated, self._check_run(updated_run, now)
 
+    def quarantine_offer(
+        self,
+        state: SurveyLivenessState,
+        run: SurveyRunLivenessState,
+        *,
+        failure_reason: str,
+        now: float,
+    ) -> SurveyRunLivenessState:
+        """Suppress a grounded offer after an unverified selection attempt."""
+        if not state.survey_offer_id:
+            return run
+        updated_run = run.model_copy(deep=True)
+        if any(
+            item.provider == state.provider
+            and item.offer_fingerprint == state.survey_offer_id
+            for item in updated_run.failed_offers
+        ):
+            return updated_run
+        updated_run.failed_offers.append(FailedSurveyOffer(
+            provider=state.provider,
+            offer_fingerprint=state.survey_offer_id,
+            survey_url_or_offer_identity=state.logical_state_id[:240],
+            failure_reason=self._outcome_class(failure_reason),
+            failed_at=now,
+        ))
+        updated_run.failed_offers = updated_run.failed_offers[-64:]
+        return updated_run
+
     def complete_attempt(
         self, state: SurveyLivenessState, run: SurveyRunLivenessState, *, now: float
     ) -> tuple[SurveyLivenessState, SurveyRunLivenessState]:
@@ -552,6 +648,7 @@ class SurveyLivenessController:
     ) -> SurveyLivenessState:
         if (
             not state.exhausted
+            and state.tactic_index >= self.config.min_cycles_before_loop_exhaustion
             and state.last_verified_progress_at > 0
             and now - state.last_verified_progress_at >= self.config.hard_max_seconds_without_progress
         ):
@@ -577,10 +674,32 @@ class SurveyLivenessController:
         """Apply the run-level wall-clock/counter breaker before a new cycle."""
         return self._check_run(run, now)
 
+    def reopen_continuous_window(
+        self, run: SurveyRunLivenessState, *, now: float
+    ) -> SurveyRunLivenessState:
+        """Open a fresh autonomous work window after a run guard trips.
+
+        Attempt-level budgets remain hard safety boundaries. Run-level limits
+        are rolling protection against one hot loop, not a terminal condition
+        for continuous survey sessions: callers may reset the window while
+        retaining failed-offer history and completion accounting.
+        """
+        checked = self._check_run(run, now)
+        if not checked.exhausted:
+            return checked
+        return checked.model_copy(update={
+            "consecutive_exhausted_surveys": 0,
+            "provider_return_count": 0,
+            "total_model_calls_without_completion": 0,
+            "last_completion_at": now,
+            "exhausted": False,
+            "exhaustion_reason": None,
+        })
+
     def check_attempt(
         self, state: SurveyLivenessState, *, now: float
     ) -> SurveyLivenessState:
-        """Apply the non-bypassable wall-clock breaker without consuming a cycle."""
+        """Apply the wall-clock breaker after the deliberation floor is met."""
         return self._check_hard_time(state, now)
 
     def diagnostic(self, state: SurveyLivenessState, run: SurveyRunLivenessState) -> dict[str, Any]:

@@ -30,19 +30,6 @@ def _survey_fast_path(
     page_text = str(state.get("page_text") or "")
     if not selector_map:
         return None
-    if state.get("survey_gate_exhausted"):
-        boundary = str(state.get("survey_home_url") or "").strip()
-        return {
-            "verb": "abandon_survey" if boundary else "wait",
-            "element_id": None, "url": boundary or None,
-            "target_name": "survey provider dashboard" if boundary else "survey gate exhausted",
-            "answer_basis": "page_navigation", "survey_boundary_reason": "SURVEY_GATE_EXHAUSTED",
-            "rationale": "The same held action exhausted its bounded recovery budget.",
-            "reasoning": "Change tactic by leaving the current survey attempt; never re-enter the same model/gate loop.",
-            "expected_change": "The provider dashboard is restored or the attempt terminates.",
-            "risk_level": "REVERSIBLE", "reversible": True, "queued_actions": [],
-            "execution_mode": "single_action",
-        }
     recovery_active = bool(
         int(state.get("stagnation_level", 0) or 0) > 0
         or int(state.get("consecutive_identical_actions", 0) or 0) >= 2
@@ -54,11 +41,13 @@ def _survey_fast_path(
     try:
         from agent_first_browse.survey.context import (
             blocking_popup_action_id,
+            failed_action_element_ids,
             is_image_code_page,
             preferred_forward_control_id,
             prepare_survey_transaction,
             rank_survey_offers,
             survey_offer_selection_route,
+            survey_persisted_cognition_enabled,
             paidwork_selection_ready,
             survey_gate_violation,
             survey_visible_form_completeness,
@@ -85,6 +74,12 @@ def _survey_fast_path(
         # perceptions; never spend correction-model or vision budget trying to
         # justify a blind Next.
         if sparse_survey_dom(page_text, selector_map):
+            # Exhausting the cheap re-render wait does not prove the survey is
+            # incompletable. Let the normal worker use fresh text/vision and a
+            # different grounded tactic; only authoritative liveness exhaustion
+            # may later propose the provider boundary.
+            if state.get("survey_gate_exhausted"):
+                return None
             from agent_first_browse.survey.context import preferred_forward_control_id
             forward_id = preferred_forward_control_id(selector_map)
             if forward_id:
@@ -139,7 +134,10 @@ def _survey_fast_path(
         except Exception as exc:
             logger.debug("Qmee active-survey fast path skipped (non-fatal): %s", exc)
 
-        popup_id = blocking_popup_action_id(selector_map)
+        popup_id = blocking_popup_action_id(
+            selector_map,
+            excluded_ids=failed_action_element_ids(state.get("history")),
+        )
         if popup_id:
             target = selector_map[popup_id]
             return {
@@ -266,6 +264,7 @@ def _survey_fast_path(
             from agent_first_browse.survey.recipes import get_survey_recipe_memory
             recipe_action = None if (
                 recovery_active or not survey_offer_selection_route(current_url)
+                or not survey_persisted_cognition_enabled()
             ) else get_survey_recipe_memory().recall(
                 url=str(state.get("current_url") or ""),
                 page_text=page_text,

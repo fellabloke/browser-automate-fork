@@ -17,6 +17,7 @@ from agent_first_browse.survey.liveness import (
     survey_offer_fingerprint,
 )
 from agent_first_browse.verification.overwatch import overwatch_node
+from agent_first_browse.workers import decision as decision_worker
 from agent_first_browse.workers.decision import invoke_worker
 
 
@@ -25,11 +26,12 @@ def _controller(**overrides) -> SurveyLivenessController:
         "max_no_progress_cycles": 6,
         "max_state_dwell_seconds": 60.0,
         "max_text_calls_per_state": 2,
-        "max_correction_calls_per_state": 1,
-        "max_vision_calls_per_state": 1,
-        "max_model_calls_per_state": 3,
+        "max_correction_calls_per_state": 2,
+        "max_vision_calls_per_state": 2,
+        "max_model_calls_per_state": 6,
         "max_recoveries_without_progress": 2,
-        "max_rollbacks_without_progress": 1,
+        "max_rollbacks_without_progress": 3,
+        "min_cycles_before_loop_exhaustion": 4,
         "hard_max_cycles_without_progress": 8,
         "hard_max_seconds_without_progress": 90.0,
         "max_consecutive_exhausted_surveys": 3,
@@ -62,7 +64,7 @@ def _failed_cycle(controller, attempt, verb, element_id, outcome, *, now):
     )
 
 
-def test_second_identical_held_action_exhausts_and_routes_to_fallback():
+def test_second_identical_held_action_requests_another_tactic_before_abandonment():
     controller = _controller()
     attempt, _run = _attempt(controller)
     attempt = _failed_cycle(
@@ -74,15 +76,13 @@ def test_second_identical_held_action_exhausts_and_routes_to_fallback():
         controller, attempt, "click", "e1", "SURVEY_GATE_HOLD", now=102.0
     )
 
-    assert attempt.exhausted
-    assert attempt.exhaustion_reason == ExhaustionReason.IDENTICAL_ACTION_LOOP
+    assert not attempt.exhausted
+    assert attempt.held_action_signatures
     assert route_to_worker({
         "continuous_survey_mode": True,
         "survey_liveness": attempt.model_dump(mode="json"),
         "plan_steps": [],
-    }) == "survey_fallback"
-    unchanged = controller.begin_cycle(attempt, kind="decision", now=103.0)
-    assert unchanged.no_progress_cycles == attempt.no_progress_cycles
+    }) == "interactor"
 
 
 def test_varying_actions_same_state_consume_global_budget():
@@ -100,39 +100,72 @@ def test_ab_state_cycle_exhausts_attempt():
     controller = _controller()
     attempt, _run = _attempt(controller)
     for index, state_id in enumerate(("A", "B", "A", "B"), 1):
+        attempt = controller.begin_cycle(attempt, now=100.0 + index)
         attempt = controller.observe_state(attempt, state_id, now=100.0 + index)
     assert attempt.exhausted
     assert attempt.exhaustion_reason == ExhaustionReason.STATE_CYCLE
+
+
+def test_verified_progress_is_never_relabelled_as_a_state_cycle():
+    controller = _controller()
+    attempt, _run = _attempt(controller)
+    for index, state_id in enumerate(("A", "B", "A", "B", "A", "B"), 1):
+        attempt = controller.observe_state(
+            attempt,
+            state_id,
+            verified_progress=True,
+            now=100.0 + index,
+            step=index,
+        )
+
+    assert not attempt.exhausted
+    assert attempt.exhaustion_reason is None
+    assert attempt.no_progress_cycles == 0
+
+
+def test_default_rollback_budget_allows_multiple_recovery_methods(monkeypatch):
+    monkeypatch.delenv("SURVEY_MAX_ROLLBACKS_WITHOUT_PROGRESS", raising=False)
+    controller = SurveyLivenessController()
+    attempt, _run = _attempt(controller)
+
+    first = controller.record_rollback(attempt, changed_state=False, now=101.0)
+    second = controller.record_rollback(first, changed_state=False, now=102.0)
+
+    assert not first.exhausted
+    assert not second.exhausted
+    assert second.rollbacks_since_progress == 2
 
 
 def test_three_repeated_states_exhaust_as_state_cycle():
     controller = _controller()
     attempt, _run = _attempt(controller)
-    attempt = controller.observe_state(attempt, "A", now=101.0)
-    attempt = controller.observe_state(attempt, "A", now=102.0)
-    attempt = controller.observe_state(attempt, "A", now=103.0)
+    for index in range(1, 5):
+        attempt = controller.begin_cycle(attempt, now=100.0 + index)
+        attempt = controller.observe_state(attempt, "A", now=100.0 + index)
     assert attempt.exhausted
     assert attempt.exhaustion_reason == ExhaustionReason.STATE_CYCLE
 
 
 def test_abc_state_cycle_exhausts_attempt():
-    controller = _controller()
+    controller = _controller(max_no_progress_cycles=8)
     attempt, _run = _attempt(controller)
     for index, state_id in enumerate(("A", "B", "C", "A", "B", "C"), 1):
+        attempt = controller.begin_cycle(attempt, now=100.0 + index)
         attempt = controller.observe_state(attempt, state_id, now=100.0 + index)
     assert attempt.exhausted
     assert attempt.exhaustion_reason == ExhaustionReason.STATE_CYCLE
 
 
-def test_verified_ab_cycle_still_exhausts_instead_of_resetting_cycle_history():
+def test_verified_ab_template_reuse_resets_cycle_history():
     controller = _controller()
     attempt, _run = _attempt(controller)
     for index, state_id in enumerate(("A", "B", "A", "B"), 1):
         attempt = controller.observe_state(
             attempt, state_id, verified_progress=True, now=100.0 + index
         )
-    assert attempt.exhausted
-    assert attempt.exhaustion_reason == ExhaustionReason.STATE_CYCLE
+    assert not attempt.exhausted
+    assert attempt.exhaustion_reason is None
+    assert attempt.state_history == ["B"]
 
 
 def test_recovery_loop_is_finite_and_exhausts_without_model_calls():
@@ -169,7 +202,10 @@ def test_liveness_fallback_is_a_registered_rollback_and_recovery_graph_target():
 
 
 def test_provider_or_model_switch_does_not_reset_logical_state_budget():
-    controller = _controller(max_model_calls_per_state=3)
+    controller = _controller(
+        max_model_calls_per_state=3,
+        max_model_calls_before_progress=3,
+    )
     attempt, run = _attempt(controller)
     attempt, run = controller.record_model_call(attempt, run, kind="text", model="a/model-1", now=101.0)
     attempt, run = controller.record_model_call(attempt, run, kind="correction", model="b/model-2", now=102.0)
@@ -206,6 +242,8 @@ def test_meaningless_dom_mutation_does_not_change_logical_state_or_reset_budget(
 def test_unverified_fingerprint_churn_cannot_reset_state_dwell_clock():
     controller = _controller(max_state_dwell_seconds=45.0)
     attempt, _run = _attempt(controller)
+    for index in range(4):
+        attempt = controller.begin_cycle(attempt, now=101.0 + index)
     churned = controller.observe_state(
         attempt,
         "panel.test|attempt|volatile-fingerprint-2",
@@ -263,7 +301,7 @@ def test_uncertain_click_gets_no_progress_credit_and_can_exhaust():
 def test_different_actions_with_same_failed_outcome_trigger_outcome_loop():
     controller = _controller(max_no_progress_cycles=20)
     attempt, _run = _attempt(controller)
-    for index, action in enumerate(("scroll", "wait", "click"), 1):
+    for index, action in enumerate(("scroll", "wait", "click", "press_key"), 1):
         attempt = controller.begin_cycle(attempt, kind="decision", now=100.0 + index)
         attempt = controller.record_outcome(
             attempt, action=action, element_id=f"e{index}", outcome="NO_STATE_CHANGE",
@@ -333,12 +371,146 @@ def test_run_level_survey_cycle_terminates_after_bounded_exhaustions():
     assert run.exhaustion_reason == ExhaustionReason.RUN_LIVENESS_EXHAUSTED
 
 
+def test_continuous_run_window_reopens_after_run_guard_without_losing_failures():
+    controller = _controller(max_consecutive_exhausted_surveys=1)
+    run = SurveyRunLivenessState(
+        run_id="run-1",
+        started_at=100.0,
+        last_completion_at=100.0,
+        consecutive_exhausted_surveys=1,
+        failed_offers=[{
+            "provider": "panel.test",
+            "offer_fingerprint": "failed-offer",
+            "failure_reason": "NO_PROGRESS_BUDGET",
+            "failed_at": 110.0,
+        }],
+    )
+
+    reopened = controller.reopen_continuous_window(run, now=120.0)
+
+    assert reopened.exhausted is False
+    assert reopened.exhaustion_reason is None
+    assert reopened.consecutive_exhausted_surveys == 0
+    assert reopened.provider_return_count == 0
+    assert reopened.total_model_calls_without_completion == 0
+    assert reopened.failed_offers[0].offer_fingerprint == "failed-offer"
+    assert reopened.last_completion_at == 120.0
+
+
 def test_state_dwell_budget_uses_monotonic_observation_time():
     controller = _controller(max_state_dwell_seconds=45.0)
     attempt, _run = _attempt(controller)
+    for index in range(4):
+        attempt = controller.begin_cycle(attempt, now=101.0 + index)
     attempt = controller.observe_state(attempt, attempt.logical_state_id, now=145.0)
     assert attempt.exhausted
     assert attempt.exhaustion_reason == ExhaustionReason.STATE_DWELL_EXHAUSTED
+
+
+def test_wall_clock_does_not_preempt_minimum_deliberation_cycles():
+    controller = _controller(
+        max_state_dwell_seconds=10.0,
+        hard_max_seconds_without_progress=15.0,
+        min_cycles_before_loop_exhaustion=4,
+    )
+    attempt, _run = _attempt(controller)
+
+    observed = controller.observe_state(
+        attempt,
+        attempt.logical_state_id,
+        now=120.0,
+    )
+
+    assert not observed.exhausted
+
+
+def test_model_thinking_time_does_not_consume_browser_stall_deadlines():
+    controller = _controller(max_state_dwell_seconds=60, hard_max_seconds_without_progress=90)
+    attempt, _run = _attempt(controller)
+
+    shifted = controller.exclude_external_wait(attempt, seconds=80.0)
+    observed = controller.observe_state(
+        shifted,
+        shifted.logical_state_id,
+        now=190.0,
+    )
+
+    assert not observed.exhausted
+    assert observed.state_entered_at == 180.0
+    assert observed.last_verified_progress_at == 180.0
+
+
+def test_coordinate_validation_can_follow_one_vision_consult_without_exhausting_attempt():
+    controller = _controller(max_model_calls_per_state=3, max_vision_calls_per_state=1)
+    attempt, run = _attempt(controller)
+    attempt, run = controller.record_model_call(
+        attempt, run, kind="text", now=101.0
+    )
+    attempt, run = controller.record_model_call(
+        attempt, run, kind="vision", now=102.0
+    )
+    attempt, run = controller.record_model_call(
+        attempt, run, kind="correction", now=103.0
+    )
+
+    assert not attempt.exhausted
+    assert attempt.vision_calls_since_progress == 1
+    assert attempt.correction_calls_since_progress == 1
+    assert attempt.total_model_calls_since_progress == 3
+
+
+def test_coordinate_validation_is_accounted_as_correction_budget(monkeypatch):
+    observed = {}
+
+    async def fake_screenshot(*_args, **_kwargs):
+        return {"ok": True, "base64": "image", "width": 100, "height": 100}
+
+    async def fake_invoke(*args, **kwargs):
+        observed["liveness_kind"] = kwargs.get("_liveness_kind")
+        response_type = args[2]
+        return response_type(
+            element_at_point="Computer/Software",
+            matches_target=True,
+            confidence=0.95,
+            reasoning="matches",
+        ), "test-vision"
+
+    monkeypatch.setattr(
+        "agent_first_browse.actions.tools.mcp_screenshot", fake_screenshot
+    )
+    valid, _reason = asyncio.run(decision_worker._validate_coord_click(
+        fake_invoke,
+        ["vision"],
+        None,
+        None,
+        x=10,
+        y=20,
+        intended_target="Computer/Software",
+        objective="Complete surveys",
+        liveness_kind="correction",
+    ))
+
+    assert valid
+    assert observed["liveness_kind"] == "correction"
+
+
+def test_first_question_gets_entry_model_grace_before_normal_state_budget():
+    controller = _controller(
+        max_text_calls_per_state=4,
+        max_correction_calls_per_state=4,
+        max_vision_calls_per_state=4,
+        max_model_calls_per_state=3,
+        max_model_calls_before_progress=6,
+    )
+    attempt, run = _attempt(controller)
+    for index in range(4):
+        attempt, run = controller.record_model_call(
+            attempt, run, kind="text", now=101.0 + index
+        )
+
+    assert not attempt.exhausted
+    assert attempt.total_model_calls_since_progress == 4
+    assert attempt.verified_progress_observed is False
 
 
 def test_overwatch_rejects_stale_attempt_before_any_execution():
@@ -384,7 +556,7 @@ def test_overwatch_rejects_stale_snapshot_before_any_execution():
     assert updates["action_outcome"] == "STALE_SNAPSHOT_REVISION"
 
 
-def test_run_exhaustion_blocks_overwatch_and_perception_before_browser_activity():
+def test_run_exhaustion_reopens_continuous_session_without_terminal_finalize():
     controller = _controller()
     attempt, run = _attempt(controller)
     run.exhausted = True
@@ -401,28 +573,130 @@ def test_run_exhaustion_blocks_overwatch_and_perception_before_browser_activity(
     )
     gate = asyncio.run(overwatch_node(state.model_dump(), page=None, critic=None))
     assert gate["action_outcome"] == "SURVEY_RUN_LIVENESS_EXHAUSTED"
-    perception = asyncio.run(brain_graph.perceive_node(state))
-    assert perception["next_node"] == "finalize"
+    recovery = asyncio.run(brain_graph.recovery_node(state))
+    assert recovery["next_node"] == "perceive"
+    assert recovery["survey_run_liveness"].exhausted is False
 
 
-def test_fallback_worker_proposes_only_safe_provider_return():
+def test_fallback_worker_proposes_only_safe_provider_return(caplog):
+    caplog.set_level("WARNING", logger="brain_graph")
+    provider_home = "https://panel.test/dashboard"
     state = brain_graph.BrainState(
         objective="Complete surveys",
         continuous_survey_mode=True,
-        survey_home_url="https://panel.test/dashboard",
+        current_url="https://survey-partner.test/question/1",
+        survey_home_url=provider_home,
+        survey_provider_urls=[provider_home, "https://other-panel.test/dashboard"],
         survey_attempt_id="attempt-1",
         snapshot_revision="snapshot-1",
         survey_liveness={
             "survey_attempt_id": "attempt-1",
             "logical_state_id": "state-1",
+            "survey_offer_id": "entered-offer",
             "exhausted": True,
             "exhaustion_reason": "NO_PROGRESS_BUDGET",
         },
     )
     updates = asyncio.run(brain_graph.survey_fallback_worker(state))
     assert updates["proposed_action"]["verb"] == "abandon_survey"
-    assert updates["proposed_action"]["url"] == "https://panel.test/dashboard"
+    assert updates["proposed_action"]["url"] == provider_home
     assert updates["proposed_action"]["survey_attempt_id"] == "attempt-1"
+    assert "SURVEY_ABANDON_AUTHORIZED" in caplog.text
+    assert '"classification":"recovery_options_exhausted"' in caplog.text
+
+
+def test_model_cannot_abandon_before_authoritative_boundary_evidence():
+    controller = _controller()
+    attempt, run = _attempt(controller)
+    state = brain_graph.BrainState(
+        objective="Complete surveys",
+        continuous_survey_mode=True,
+        current_url="https://survey-partner.test/question/4",
+        survey_home_url="https://panel.test/dashboard",
+        snapshot_revision="snapshot-4",
+        survey_attempt_id=attempt.survey_attempt_id,
+        survey_liveness=attempt.model_copy(update={
+            "snapshot_revision": "snapshot-4",
+            "logical_state_id": "question-4",
+        }),
+        survey_run_liveness=run,
+        proposed_action={
+            "verb": "abandon_survey",
+            "url": "https://panel.test/dashboard",
+            "survey_attempt_id": attempt.survey_attempt_id,
+            "logical_state_id": "question-4",
+            "snapshot_revision": "snapshot-4",
+        },
+    )
+
+    updates = asyncio.run(overwatch_node(state.model_dump(), page=None, critic=None))
+
+    assert updates["overwatch_verdict"] == "retry"
+    assert updates["action_outcome"] == "SURVEY_ABANDON_NOT_AUTHORIZED"
+
+
+def test_proposal_cannot_self_authorize_liveness_fallback():
+    controller = _controller()
+    attempt, run = _attempt(controller)
+    state = brain_graph.BrainState(
+        objective="Complete surveys",
+        continuous_survey_mode=True,
+        current_url="https://survey-partner.test/question/4",
+        survey_home_url="https://panel.test/dashboard",
+        snapshot_revision="snapshot-4",
+        survey_attempt_id=attempt.survey_attempt_id,
+        survey_liveness=attempt.model_copy(update={
+            "snapshot_revision": "snapshot-4",
+            "logical_state_id": "question-4",
+        }),
+        survey_run_liveness=run,
+        proposed_action={
+            "verb": "abandon_survey",
+            "url": "https://panel.test/dashboard",
+            "survey_attempt_id": attempt.survey_attempt_id,
+            "logical_state_id": "question-4",
+            "snapshot_revision": "snapshot-4",
+            "liveness_fallback": True,
+        },
+    )
+
+    updates = asyncio.run(overwatch_node(state.model_dump(), page=None, critic=None))
+
+    assert updates["overwatch_verdict"] == "retry"
+    assert updates["action_outcome"] == "SURVEY_ABANDON_NOT_AUTHORIZED"
+
+
+def test_dashboard_selection_exhaustion_rotates_to_next_provider():
+    providers = [
+        "https://panel-one.test/dashboard",
+        "https://panel-two.test/dashboard",
+        "https://panel-three.test/dashboard",
+    ]
+    state = brain_graph.BrainState(
+        objective="Complete surveys",
+        continuous_survey_mode=True,
+        current_url=providers[1],
+        survey_home_url=providers[1],
+        survey_provider_urls=providers,
+        survey_provider_index=1,
+        survey_attempt_id="attempt-1",
+        snapshot_revision="snapshot-1",
+        survey_liveness={
+            "survey_attempt_id": "attempt-1",
+            "provider": "panel-two.test",
+            "survey_offer_id": "",
+            "logical_state_id": "state-1",
+            "exhausted": True,
+            "exhaustion_reason": "IDENTICAL_ACTION_LOOP",
+        },
+    )
+
+    updates = asyncio.run(brain_graph.survey_fallback_worker(state))
+
+    assert updates["proposed_action"]["verb"] == "abandon_survey"
+    assert updates["proposed_action"]["url"] == providers[2]
+    assert updates["survey_boundary_target_url"] == providers[2]
+    assert updates["survey_boundary_reason"].startswith("provider_rotated:")
 
 
 def test_router_node_charges_every_decision_cycle(monkeypatch):
@@ -451,12 +725,12 @@ def test_router_node_charges_every_decision_cycle(monkeypatch):
     assert second["survey_liveness"].exhaustion_reason == ExhaustionReason.NO_PROGRESS_BUDGET
 
 
-def test_rollback_budget_exhausts_before_restrategy_model_call(monkeypatch):
+def test_third_rollback_exhausts_after_two_recovery_methods(monkeypatch):
     controller = _controller()
     attempt, run = _attempt(controller)
     attempt = attempt.model_copy(update={
         "attempt_started_at": time.time(), "last_verified_progress_at": time.time(),
-        "state_entered_at": time.time(),
+        "state_entered_at": time.time(), "rollbacks_since_progress": 2,
     })
 
     async def forbidden_model(*_args, **_kwargs):
@@ -523,7 +797,235 @@ def test_offer_commit_starts_clean_attempt_with_stable_offer_identity(monkeypatc
     assert updates["survey_liveness"].no_progress_cycles == 0
 
 
-def test_overwatch_liveness_second_hold_exhausts_without_a_third_decision():
+def test_failed_dashboard_offer_is_bound_and_quarantined_before_abandon(
+    caplog,
+):
+    caplog.set_level("INFO", logger="brain_graph")
+    controller = _controller()
+    attempt, run = _attempt(controller, offer="")
+    state = brain_graph.BrainState(
+        objective="Complete surveys",
+        run_id="run-1",
+        continuous_survey_mode=True,
+        survey_home_url="https://panel.test/dashboard",
+        current_url="https://panel.test/dashboard",
+        snapshot_revision="snapshot-dashboard",
+        survey_attempt_id=attempt.survey_attempt_id,
+        survey_liveness=attempt,
+        survey_run_liveness=run,
+        selector_map={"e1": {"text": "£1.00 • 10 minutes", "kind": "button"}},
+    )
+
+    bound = brain_graph._bind_proposal_to_liveness(state, {
+        "proposed_action": {
+            "verb": "click",
+            "element_id": "e1",
+            "target_name": "£1.00 • 10 minutes truncated",
+            "answer_basis": "reward_per_minute",
+        },
+    })
+
+    expected_fingerprint = "97c627eadc6df5f60246"
+    assert bound["proposed_action"]["survey_stage"] == "offer_selection"
+    assert bound["proposed_action"]["survey_offer_fingerprint"] == expected_fingerprint
+    assert bound["survey_liveness"].survey_offer_id == expected_fingerprint
+    assert bound["survey_run_liveness"].attempted_survey_fingerprints == [
+        expected_fingerprint
+    ]
+
+    failed_state = brain_graph.BrainState.model_validate({
+        **state.model_dump(),
+        **bound,
+    })
+    failed = brain_graph._apply_overwatch_liveness(
+        failed_state,
+        {
+            "overwatch_verdict": "retry",
+            "action_outcome": "NO_STATE_CHANGE",
+            "total_actions": 1,
+        },
+        now=101.0,
+    )
+    assert failed["survey_run_liveness"].failed_offers[0].offer_fingerprint == (
+        expected_fingerprint
+    )
+    assert "SURVEY_OFFER_SELECTION_EVENT" in caplog.text
+    assert '"outcome":"offer_selection_no_effect"' in caplog.text
+    assert '"offer_suppressed":true' in caplog.text
+
+    async def forbidden_model(*_args, **_kwargs):
+        raise AssertionError("failed offer suppression must select the alternate deterministically")
+
+    alternate = asyncio.run(invoke_worker(
+        {
+            **failed_state.model_dump(mode="json"),
+            **{
+                key: value.model_dump(mode="json") if hasattr(value, "model_dump") else value
+                for key, value in failed.items()
+            },
+            "selector_map": {
+                "e1": {"text": "£1.00 • 10 minutes", "kind": "button"},
+                "e2": {"text": "£0.80 • 10 minutes", "kind": "button"},
+            },
+            "page_text": "Available surveys",
+            "plan_steps": [],
+        },
+        "system",
+        [],
+        None,
+        None,
+        forbidden_model,
+        vision_chain=[],
+    ))
+    assert alternate["proposed_action"]["element_id"] == "e2"
+
+    exhausted = controller.exhaust(
+        failed["survey_liveness"], ExhaustionReason.NO_PROGRESS_BUDGET, now=102.0
+    )
+    abandon_state = brain_graph.BrainState.model_validate({
+        **failed_state.model_dump(),
+        **failed,
+        "survey_liveness": exhausted,
+        "proposed_action": {
+            "verb": "abandon_survey",
+            "url": "https://panel.test/dashboard",
+            "liveness_fallback": True,
+        },
+    })
+    abandoned = brain_graph._apply_overwatch_liveness(abandon_state, {
+        "overwatch_verdict": "pass",
+        "action_outcome": "→ OK (provider restored)",
+        "history": [{"url": "https://panel.test/dashboard"}],
+    }, now=103.0)
+
+    assert abandoned["survey_run_liveness"].failed_offers[0].offer_fingerprint == (
+        expected_fingerprint
+    )
+    assert len(abandoned["survey_run_liveness"].failed_offers) == 1
+
+
+def test_pre_execution_offer_rejection_does_not_quarantine_valid_card():
+    controller = _controller()
+    attempt, run = _attempt(controller, offer="")
+    state = brain_graph.BrainState(
+        objective="Complete surveys",
+        run_id="run-1",
+        continuous_survey_mode=True,
+        survey_home_url="https://panel.test/dashboard",
+        current_url="https://panel.test/dashboard",
+        snapshot_revision="snapshot-dashboard",
+        survey_attempt_id=attempt.survey_attempt_id,
+        survey_liveness=attempt,
+        survey_run_liveness=run,
+        selector_map={"e1": {"text": "£1.00 • 10 minutes", "kind": "button"}},
+    )
+    bound = brain_graph._bind_proposal_to_liveness(state, {
+        "proposed_action": {
+            "verb": "click",
+            "element_id": "e1",
+            "answer_basis": "reward_per_minute",
+        },
+    })
+    bound_state = brain_graph.BrainState.model_validate({
+        **state.model_dump(),
+        **bound,
+    })
+
+    rejected = brain_graph._apply_overwatch_liveness(
+        bound_state,
+        {
+            "overwatch_verdict": "retry",
+            "action_outcome": "STALE_SNAPSHOT_REVISION",
+        },
+        now=101.0,
+    )
+
+    assert rejected["survey_run_liveness"].failed_offers == []
+
+
+def test_verified_dashboard_change_keeps_offer_eligible_while_entry_settles(caplog):
+    controller = _controller()
+    attempt, run = _attempt(controller, offer="")
+    state = brain_graph.BrainState(
+        objective="Complete surveys",
+        run_id="run-1",
+        continuous_survey_mode=True,
+        survey_home_url="https://panel.test/dashboard",
+        current_url="https://panel.test/dashboard",
+        snapshot_revision="snapshot-dashboard",
+        survey_attempt_id=attempt.survey_attempt_id,
+        survey_liveness=attempt,
+        survey_run_liveness=run,
+        selector_map={"e1": {"text": "£1.00 • 10 minutes", "kind": "button"}},
+    )
+    bound = brain_graph._bind_proposal_to_liveness(state, {
+        "proposed_action": {
+            "verb": "click",
+            "element_id": "e1",
+            "target_name": "£1.00 • 10 minutes",
+            "answer_basis": "reward_per_minute",
+        },
+    })
+    bound_state = brain_graph.BrainState.model_validate({**state.model_dump(), **bound})
+
+    updates = brain_graph._apply_overwatch_liveness(
+        bound_state,
+        {
+            "overwatch_verdict": "pass",
+            "action_outcome": "→ OK (DOM changed)",
+            "total_actions": 1,
+            "history": [{"url": "https://panel.test/dashboard"}],
+        },
+        now=101.0,
+    )
+
+    assert updates["survey_run_liveness"].failed_offers == []
+    assert not updates["survey_liveness"].exhausted
+    assert '"outcome":"offer_selection_progress_pending"' in caplog.text
+    assert '"offer_suppressed":false' in caplog.text
+
+
+def test_verified_offer_commit_preserves_prebound_attempt_identity(monkeypatch):
+    monkeypatch.setattr(brain_graph, "_PRM_CRITIC", None)
+    controller = _controller()
+    attempt, run = _attempt(controller, offer="")
+    state = brain_graph.BrainState(
+        objective="Complete surveys",
+        run_id="run-1",
+        continuous_survey_mode=True,
+        survey_home_url="https://panel.test/dashboard",
+        current_url="https://panel.test/dashboard",
+        snapshot_revision="snapshot-dashboard",
+        survey_attempt_id=attempt.survey_attempt_id,
+        survey_liveness=attempt,
+        survey_run_liveness=run,
+        selector_map={"e1": {"text": "£1.00 • 10 minutes", "kind": "button"}},
+    )
+    bound = brain_graph._bind_proposal_to_liveness(state, {
+        "proposed_action": {
+            "verb": "click",
+            "element_id": "e1",
+            "target_name": "£1.00 • 10 minutes",
+            "answer_basis": "reward_per_minute",
+            "offer_reward": "1.00",
+            "offer_minutes": 10,
+            "offer_currency": "£",
+        },
+    })
+    committed_state = brain_graph.BrainState.model_validate({
+        **state.model_dump(),
+        **bound,
+        "action_outcome": "→ OK (navigated)",
+    })
+
+    committed = asyncio.run(brain_graph.commit_node(committed_state))
+
+    assert committed["survey_attempt_id"] == attempt.survey_attempt_id
+    assert committed["survey_liveness"].survey_offer_id == "97c627eadc6df5f60246"
+    assert committed["survey_run_liveness"].attempts_started == 1
+
+
+def test_overwatch_liveness_second_hold_preserves_attempt_for_new_tactic():
     controller = _controller()
     attempt, run = _attempt(controller)
     attempt = attempt.model_copy(update={
@@ -550,9 +1052,10 @@ def test_overwatch_liveness_second_hold_exhausts_without_a_third_decision():
         state, {"overwatch_verdict": "retry", "action_outcome": "SURVEY_GATE_HOLD"},
         now=time.time(),
     )
-    assert second["survey_liveness"].exhaustion_reason == ExhaustionReason.IDENTICAL_ACTION_LOOP
+    assert not second["survey_liveness"].exhausted
+    assert second["survey_liveness"].exhaustion_reason is None
     routed = verdict_router({**state.model_dump(), **second})
-    assert routed == "survey_fallback"
+    assert routed == "retry"
 
 
 def test_verified_fallback_suppresses_offer_and_records_provider_boundary():
@@ -827,3 +1330,104 @@ def test_unauthenticated_provider_rotates_once_when_an_alternative_exists():
     assert updates["survey_abandon_required"]
     assert updates["survey_boundary_reason"] == "provider_rotated:authentication_required"
     assert updates["survey_boundary_target_url"] == "https://surveys.example/dashboard"
+
+
+def test_auth_failure_uses_provider_learning_to_avoid_immediate_failed_provider(monkeypatch):
+    monkeypatch.setattr(
+        "agent_first_browse.survey.outcomes.choose_survey_provider_index",
+        lambda *_args, **_kwargs: 0,
+    )
+    providers = [
+        "https://www.qmee.com/en-gb/surveys",
+        "https://www.surveystreak.com/?page=dashboard",
+        "https://surveys.gobranded.com/members",
+    ]
+    state = brain_graph.BrainState(
+        objective="Complete surveys",
+        run_id="run-1",
+        continuous_survey_mode=True,
+        survey_home_url=providers[1],
+        survey_provider_urls=providers,
+        survey_provider_index=1,
+    )
+
+    updates = brain_graph._survey_provider_authentication_updates(
+        state,
+        current_url="https://www.surveystreak.com/?page=dashboard",
+        has_login_form=True,
+    )
+
+    assert updates["survey_boundary_target_url"] == providers[0]
+
+
+def test_auth_failure_is_recorded_and_excluded_from_future_provider_rotation():
+    providers = [
+        "https://www.surveystreak.com/?page=dashboard",
+        "https://www.paidwork.com/earn/filling-out/bitlabs",
+    ]
+    state = brain_graph.BrainState(
+        objective="Go to surveystreak and complete a survey",
+        run_id="run-auth-cycle",
+        continuous_survey_mode=True,
+        survey_home_url=providers[0],
+        survey_provider_urls=providers,
+        survey_provider_index=0,
+    )
+
+    updates = brain_graph._survey_provider_authentication_updates(
+        state,
+        current_url="https://www.surveystreak.com/?page=dashboard",
+        has_login_form=True,
+    )
+
+    assert updates["survey_provider_auth_failures"] == ["surveystreak.com"]
+    assert updates["survey_boundary_target_url"] == providers[1]
+
+
+def test_available_dashboard_offers_override_a_standalone_sign_in_signal():
+    state = brain_graph.BrainState(
+        objective="Go to surveystreak and complete a survey",
+        run_id="run-offers-visible",
+        continuous_survey_mode=True,
+        survey_home_url="https://www.surveystreak.com/?page=dashboard",
+        survey_provider_urls=[
+            "https://www.surveystreak.com/?page=dashboard",
+            "https://www.paidwork.com/earn/filling-out/bitlabs",
+        ],
+    )
+
+    assert brain_graph._survey_provider_authentication_updates(
+        state,
+        current_url="https://www.surveystreak.com/?page=dashboard",
+        has_login_form=True,
+        has_survey_offers=True,
+    ) == {}
+
+
+def test_auth_cycle_stops_after_each_provider_has_failed_authentication():
+    providers = [
+        "https://www.surveystreak.com/?page=dashboard",
+        "https://www.paidwork.com/earn/filling-out/bitlabs",
+    ]
+    state = brain_graph.BrainState(
+        objective="Go to surveystreak and complete a survey",
+        run_id="run-auth-cycle",
+        continuous_survey_mode=True,
+        survey_home_url=providers[1],
+        survey_provider_urls=providers,
+        survey_provider_index=1,
+        survey_provider_auth_failures=["surveystreak.com"],
+    )
+
+    updates = brain_graph._survey_provider_authentication_updates(
+        state,
+        current_url="https://www.paidwork.com/sign-in?next=surveys",
+        has_login_form=True,
+    )
+
+    assert updates["survey_provider_auth_failures"] == [
+        "surveystreak.com",
+        "paidwork.com",
+    ]
+    assert updates["next_node"] == "finalize"
+    assert not updates.get("survey_abandon_required", False)

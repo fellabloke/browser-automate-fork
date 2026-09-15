@@ -179,15 +179,19 @@ class BrainState(BaseModel):
     survey_unsupported_offer_signatures: list[str] = Field(default_factory=list)
     survey_unsupported_count: int = 0
     survey_empty_page_streak: int = 0
+    survey_empty_page_since: float = 0.0
     survey_provider_urls: list[str] = Field(default_factory=list)
     survey_provider_index: int = 0
+    # Providers that have presented an authentication wall during this run.
+    # This is run-scoped quarantine, not durable provider failure memory: a new
+    # run may legitimately retry after the user has signed in.
+    survey_provider_auth_failures: list[str] = Field(default_factory=list)
     survey_provider_start_step: int = 0
     survey_provider_started_at: float = 0.0
     survey_provider_start_transitions: int = 0
     survey_provider_question_started: bool = False
-    # Number of consecutive perception turns spent on an offer dashboard. This
-    # is independent of same_url_streak because dashboard contents can refresh
-    # and change its fingerprint without any survey actually opening.
+    # Number of grounded offer-selection actions that actually failed on the
+    # current dashboard. Merely perceiving visible offers is not a stall.
     survey_dashboard_stall_steps: int = 0
     survey_dashboard_stall_since: float = 0.0
     survey_provider_rotate_required: bool = False

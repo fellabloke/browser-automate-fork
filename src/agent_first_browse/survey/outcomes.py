@@ -88,6 +88,7 @@ class SurveyOutcomeStore:
             "attempts": 0,
             "completions": 0,
             "screened_out": 0,
+            "verified_entries": 0,
             "abandoned": 0,
             "total_seconds": 0.0,
             "last_result": "",
@@ -96,6 +97,10 @@ class SurveyOutcomeStore:
         stats["attempts"] = int(stats.get("attempts", 0) or 0) + 1
         stats["completions"] = int(stats.get("completions", 0) or 0) + int(completed)
         stats["screened_out"] = int(stats.get("screened_out", 0) or 0) + int(screened_out)
+        verified_entry = completed or screened_out or bool(survey_url) or int(questions or 0) > 0
+        stats["verified_entries"] = int(stats.get("verified_entries", 0) or 0) + int(
+            verified_entry
+        )
         stats["abandoned"] = int(stats.get("abandoned", 0) or 0) + int(
             not completed and not screened_out
         )
@@ -125,16 +130,28 @@ class SurveyOutcomeStore:
     def expected_completions_per_hour(stats: dict[str, Any]) -> float:
         attempts = max(0, int(stats.get("attempts", 0) or 0))
         completions = max(0, int(stats.get("completions", 0) or 0))
-        # Conservative Beta(1,2) qualification+completion prior and two
-        # 15-minute pseudo-observations keep one lucky short completion from
-        # monopolising the run while still learning quickly.
-        probability = (completions + 1.0) / (attempts + 3.0)
+        # Entry is a separate learned stage. A provider that cannot get the
+        # browser into a survey must not be rewarded merely because another
+        # provider has supplied completion history. Infer entries for old
+        # records written before verified_entries existed.
+        entries = max(
+            int(stats.get("verified_entries", 0) or 0),
+            completions + int(stats.get("screened_out", 0) or 0),
+        )
+        entry_probability = (entries + 1.0) / (attempts + 2.0)
+        completion_probability = (completions + 1.0) / (entries + 2.0)
         mean_seconds = (
             float(stats.get("total_seconds", 0.0) or 0.0) + 1800.0
         ) / (attempts + 2.0)
         mean_seconds = max(60.0, mean_seconds)
         exploration = 0.20 / math.sqrt(attempts + 1.0)
-        return probability * 3600.0 / mean_seconds + exploration
+        return (
+            entry_probability
+            * completion_probability
+            * 3600.0
+            / mean_seconds
+            + exploration
+        )
 
     def choose_index(
         self,
@@ -143,16 +160,41 @@ class SurveyOutcomeStore:
         current_index: int | None = None,
         pending_failure: bool = False,
         exclude_current: bool = False,
+        use_persisted_history: bool = True,
     ) -> int:
         if not urls:
             return 0
-        document = self.load()
+        document = self.load() if use_persisted_history else {}
         providers = document.get("providers") or {}
+        stats_by_index = [
+            deepcopy(providers.get(provider_key(url)) or {})
+            for url in urls
+        ]
+        # Historical abandonment volume is not evidence that a provider is
+        # good. Without a verified completion, the Bayesian score can make a
+        # less-attempted but repeatedly failing provider monopolise startup
+        # (which previously made Branded Surveys the default). Preserve
+        # configured order until at least one provider has a real completion;
+        # normal pending-failure rotation still skips the current provider.
+        if not any(
+            max(
+                int(stats.get("completions", 0) or 0),
+                int(stats.get("screened_out", 0) or 0),
+                int(stats.get("verified_entries", 0) or 0),
+            ) > 0
+            for stats in stats_by_index
+        ):
+            candidates = [
+                index for index in range(len(urls))
+                if not (exclude_current and current_index == index and len(urls) > 1)
+            ]
+            if candidates:
+                return candidates[0]
         candidates: list[tuple[float, int]] = []
         for index, url in enumerate(urls):
             if exclude_current and current_index == index and len(urls) > 1:
                 continue
-            stats = deepcopy(providers.get(provider_key(url)) or {})
+            stats = stats_by_index[index]
             if pending_failure and current_index == index:
                 stats["attempts"] = int(stats.get("attempts", 0) or 0) + 1
                 stats["total_seconds"] = float(stats.get("total_seconds", 0.0) or 0.0) + 900.0
@@ -177,10 +219,16 @@ def choose_survey_provider_index(
     current_index: int | None = None,
     pending_failure: bool = False,
     exclude_current: bool = False,
+    use_persisted_history: bool | None = None,
 ) -> int:
+    if use_persisted_history is None:
+        from agent_first_browse.survey.context import survey_persisted_cognition_enabled
+
+        use_persisted_history = survey_persisted_cognition_enabled()
     return get_survey_outcome_store().choose_index(
         urls,
         current_index=current_index,
         pending_failure=pending_failure,
         exclude_current=exclude_current,
+        use_persisted_history=use_persisted_history,
     )

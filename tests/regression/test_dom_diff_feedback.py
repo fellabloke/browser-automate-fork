@@ -17,6 +17,36 @@ from agent_first_browse.verification.feedback import FailureClass, classify_fail
 from agent_first_browse.perception.diff import progress_phrase, signal_vector_diff, state_change_score
 
 
+class _PageContext:
+    def __init__(self, *pages):
+        self.pages = list(pages)
+
+
+class _Page:
+    def __init__(self, *pages):
+        self.context = _PageContext(*pages)
+
+    def on(self, *_args):
+        return None
+
+
+def test_new_page_injection_clears_page_scoped_execution_caches():
+    old_page = _Page()
+    new_page = _Page()
+    new_page.context.pages = [new_page]
+    mcp_tools._SELECTOR_MAP = {"e1": {"text": "stale"}}
+    mcp_tools._CRASHED_PAGE_IDS = {id(old_page)}
+    mcp_tools._KNOWN_PAGE_IDS = {id(old_page)}
+    mcp_tools._WATCHED_PAGE_IDS = {id(old_page)}
+
+    mcp_tools.set_page(new_page)
+
+    assert mcp_tools._SELECTOR_MAP == {}
+    assert mcp_tools._CRASHED_PAGE_IDS == set()
+    assert mcp_tools._KNOWN_PAGE_IDS == {id(new_page)}
+    assert mcp_tools._WATCHED_PAGE_IDS == {id(new_page)}
+
+
 def _sig(**kw):
     base = {"allCount": 100, "childCount": 5, "dialogs": 0, "expanded": 0,
             "interactives": 20, "activeTag": "BODY", "scrollH": 2000, "path": "/x"}

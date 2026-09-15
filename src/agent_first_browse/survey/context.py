@@ -87,11 +87,26 @@ def survey_perception_wait_mode(state: dict[str, Any], current_url: str) -> str:
         and _FORWARD_CONTROL.search(recent_target)
         and "ok" in str(recent[0].get("outcome") or "").lower()
     )
+    offer_selection = bool(
+        recent
+        and str(recent[0].get("verb") or "").lower() == "click"
+        and str(recent[0].get("answer_basis") or "").lower() == "reward_per_minute"
+        and "ok" in str(recent[0].get("outcome") or "").lower()
+    )
+    prior_snapshot_empty = bool(
+        ("page_text" in state or "selector_map" in state)
+        and
+        not str(state.get("page_text") or "").strip()
+        and not (state.get("selector_map") or {})
+        and current_url != str(state.get("survey_home_url") or "")
+    )
     if (
         not previous_url
         or current_url != previous_url
         or any(term in outcome for term in ("navigated", "new tab adopted", "provider restored"))
         or forward_submission
+        or offer_selection
+        or prior_snapshot_empty
         or "transaction " in outcome
         or str(state.get("page_fsm") or "").upper() == "LOADING"
     ):
@@ -142,6 +157,18 @@ def is_continuous_survey_mission(objective: str) -> bool:
     return not bool(_ONE_SURVEY_ONLY.search(objective or ""))
 
 
+def survey_persisted_cognition_enabled() -> bool:
+    """Whether prior-run cognitive memory may steer a new survey run.
+
+    Audit telemetry and the user-authorized respondent profile remain durable.
+    Provider outcomes, learned workflows, and replay recipes are deliberately
+    opt-in because stale browser assumptions can create deterministic loops.
+    """
+    return os.getenv("SURVEY_PERSISTED_COGNITION_ENABLED", "false").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
 def survey_failure_kind(page_text: str) -> str:
     """Classify terminal provider failures that should return to the offer list."""
     text = re.sub(r"\s+", " ", str(page_text or "")).strip().lower()
@@ -161,17 +188,31 @@ def survey_failure_kind(page_text: str) -> str:
         return ""
     if "not disqualified" in text or "not been disqualified" in text:
         return ""
-    patterns = (
+    if re.search(
+        r"\bif you (?:did not qualify|were disqualified|were screened out)\b",
+        text,
+    ):
+        return ""
+    terminal_patterns = (
         ("disqualified", (
-            "disqualified", "screened out", "did not qualify", "not qualify",
-            "haven't qualified", "have not qualified", "not eligible",
-            "no surveys at this time",
+            r"\b(?:sorry|unfortunately|you(?:'ve| have| were| are)?)\b.{0,55}"
+            r"(?:disqualified|screened out|did not qualify|haven't qualified|"
+            r"have not qualified|not eligible)",
+            r"\bno surveys (?:are )?available at this time\b",
+            r"\bno surveys at this time\b",
         )),
-        ("quota_full", ("quota full", "quota is full", "survey is full", "no longer accepting")),
-        ("load_failed", ("failed to load", "unable to load", "could not load", "technical issue loading")),
+        ("quota_full", (
+            r"\bquota (?:is )?full\b", r"\b(?:this |the )?survey is full\b",
+            r"\b(?:survey|study) (?:is )?no longer accepting\b",
+        )),
+        ("load_failed", (
+            r"\b(?:this |the )?(?:survey|questionnaire|page) failed to load\b",
+            r"\b(?:unable|could not) to load (?:this |the )?(?:survey|questionnaire|page)\b",
+            r"\btechnical issue loading (?:this |the )?(?:survey|questionnaire|page)\b",
+        )),
     )
-    for kind, needles in patterns:
-        if any(needle in text for needle in needles):
+    for kind, patterns in terminal_patterns:
+        if any(re.search(pattern, text) for pattern in patterns):
             return kind
     return ""
 
@@ -676,8 +717,8 @@ def rolling_continuous_budget(step_number: int, max_steps: int, chunk: int = 25)
 
 
 DEFAULT_SURVEY_PROVIDER_URLS = (
-    "https://www.qmee.com/en-gb/surveys",
     "https://www.surveystreak.com/?page=dashboard",
+    "https://app.primeopinion.com/surveys",
 )
 
 
@@ -700,7 +741,13 @@ def survey_provider_urls(raw: str | None = None) -> list[str]:
 
 
 def requested_provider_index(objective: str, urls: list[str]) -> int | None:
-    """Match an explicitly named provider before applying outcome learning."""
+    """Match an explicitly named provider before applying outcome learning.
+
+    Operators commonly use a panel's brand name rather than copying its URL.
+    Treat those names as explicit intent too; otherwise the learned provider
+    ranking can silently override a direct instruction such as "use
+    SurveyStreak".
+    """
     text = str(objective or "").lower()
     if not text or not urls:
         return None
@@ -710,6 +757,19 @@ def requested_provider_index(objective: str, urls: list[str]) -> int | None:
             host = (parsed.hostname or "").lower().removeprefix("www.")
             path = parsed.path.rstrip("/").lower()
             if host and host in text and (not path or path in text):
+                return index
+
+            normalized_host = re.sub(r"[^a-z0-9]+", "", host)
+            normalized_text = re.sub(r"[^a-z0-9]+", "", text)
+            known_names = {
+                normalized_host,
+                normalized_host.removesuffix("com"),
+            }
+            if "surveystreak" in normalized_host:
+                known_names.update({"surveystreak", "surveystreakpanel"})
+            if "gobranded" in normalized_host or "branded" in normalized_host:
+                known_names.update({"branded", "brandedsurveys", "gobranded"})
+            if any(name and name in normalized_text for name in known_names):
                 return index
         except Exception:
             continue
@@ -757,6 +817,38 @@ def survey_dashboard_stall_timeout_seconds() -> float:
         return max(10.0, float(os.getenv("SURVEY_DASHBOARD_STALL_TIMEOUT_SECONDS", "30")))
     except (TypeError, ValueError):
         return 30.0
+
+
+def survey_dashboard_failure_count(history: list[dict[str, Any]], dashboard_url: str) -> int:
+    """Count grounded offer selections that actually failed on this dashboard."""
+    dashboard = canonical_survey_url(dashboard_url)
+    failed_steps: set[str] = set()
+    for item in reversed(list(history or [])[-16:]):
+        if canonical_survey_url(str(item.get("pre_url") or "")) != dashboard:
+            continue
+        verb = str(item.get("verb") or "").lower()
+        outcome = str(item.get("outcome") or "").lstrip()
+        if outcome.startswith("→ OK") and verb in {
+            "click", "press_enter", "press_key", "type", "select_option",
+            "set_date_of_birth", "drag_and_drop",
+        }:
+            break
+        if verb != "click":
+            continue
+        if str(item.get("answer_basis") or "").lower() != "reward_per_minute":
+            continue
+        identity = str(item.get("step") or item.get("action_signature") or len(failed_steps))
+        failed_steps.add(identity)
+    return len(failed_steps)
+
+
+def survey_empty_page_failure_ready(*, streak: int, since: float, now: float) -> bool:
+    """Return whether a repeatedly blank survey page has exhausted its load grace."""
+    try:
+        grace = max(10.0, float(os.getenv("SURVEY_LOAD_FAILURE_GRACE_SECONDS", "30")))
+    except (TypeError, ValueError):
+        grace = 30.0
+    return bool(streak >= 3 and since > 0 and now - since >= grace)
 
 
 def survey_stuck_timeout_seconds() -> float:
@@ -812,12 +904,13 @@ def survey_stuck_watch_updates(
     elif identity != previous_identity or since <= 0:
         since = observed_at
 
-    elapsed = max(0.0, observed_at - since) if active and identity else 0.0
     # Provider/model latency is not browser inactivity. Consume the measured
-    # inference time once on the following perception pass so a slow failover
-    # chain cannot make an otherwise active survey hit the stuck boundary.
+    # inference time once on the following perception pass. Shift the durable
+    # anchor rather than subtracting only from this sample so multiple slow
+    # failover calls cannot accumulate into a false browser-stall timeout.
     if active and identity == previous_identity:
-        elapsed = max(0.0, elapsed - model_wait_seconds)
+        since += model_wait_seconds
+    elapsed = max(0.0, observed_at - since) if active and identity else 0.0
     timed_out = bool(
         active
         and identity
@@ -913,6 +1006,8 @@ def survey_cycle_cleanup_updates(
         "captcha_last_result": "",
         "survey_cycle_boundary_pending": False,
         "survey_provider_question_started": False,
+        "survey_empty_page_streak": 0,
+        "survey_empty_page_since": 0.0,
         "survey_dashboard_stall_steps": 0,
         "survey_dashboard_stall_since": 0.0,
         "survey_provider_start_step": int(state.get("step_number", 0) or 0),
@@ -1686,7 +1781,31 @@ def prepare_survey_transaction(
     return prepared, ""
 
 
-def blocking_popup_action_id(selector_map: dict[str, dict]) -> str:
+def failed_action_element_ids(history: list[dict[str, Any]] | None) -> set[str]:
+    """Return page-local controls whose recent side effect was disproven.
+
+    Popup routing used to ignore this quarantine and redirect every fresh
+    dashboard offer back to the same dead close button. Keep the helper
+    evidence-based and bounded to the supplied current-run history.
+    """
+    failed: set[str] = set()
+    for item in list(history or [])[-12:]:
+        if not isinstance(item, dict):
+            continue
+        outcome = " ".join(
+            str(item.get(key) or "")
+            for key in ("action_outcome", "outcome", "reasoning")
+        ).lower()
+        if any(token in outcome for token in ("failed", "no_state_change", "no effect", "unconfirmed")):
+            element_id = str(item.get("element_id") or "").strip()
+            if element_id:
+                failed.add(element_id)
+    return failed
+
+
+def blocking_popup_action_id(
+    selector_map: dict[str, dict], *, excluded_ids: set[str] | None = None,
+) -> str:
     """Return the safest visible action inside a blocking modal/overlay.
 
     The DOM extractor marks each actionable descendant of a real dialog.  This
@@ -1696,6 +1815,7 @@ def blocking_popup_action_id(selector_map: dict[str, dict]) -> str:
     modal_elements = [
         (str(eid), element) for eid, element in (selector_map or {}).items()
         if element.get("in_modal") is True
+        and str(eid) not in (excluded_ids or set())
     ]
     if not modal_elements:
         return ""
@@ -1725,7 +1845,9 @@ def blocking_popup_action_id(selector_map: dict[str, dict]) -> str:
     return min(ranked)[1] if ranked else ""
 
 
-def popup_blocks_action(action: Any, selector_map: dict[str, dict]) -> str:
+def popup_blocks_action(
+    action: Any, selector_map: dict[str, dict], *, excluded_ids: set[str] | None = None,
+) -> str:
     """Return a deterministic popup action when the proposal targets behind it."""
     action_type = getattr(action, "action_type", None) or (
         action.get("verb") if isinstance(action, dict) else ""
@@ -1733,7 +1855,7 @@ def popup_blocks_action(action: Any, selector_map: dict[str, dict]) -> str:
     element_id = getattr(action, "element_id", None) or (
         action.get("element_id") if isinstance(action, dict) else None
     )
-    popup_action = blocking_popup_action_id(selector_map)
+    popup_action = blocking_popup_action_id(selector_map, excluded_ids=excluded_ids)
     if action_type != "click" or not element_id or not popup_action:
         return ""
     target = selector_map.get(str(element_id)) or {}

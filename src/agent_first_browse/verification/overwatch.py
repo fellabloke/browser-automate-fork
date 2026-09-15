@@ -215,7 +215,41 @@ async def overwatch_node(state: dict[str, Any], page, critic, action_verifier=No
         is_fallback = bool(
             str(proposed.get("verb") or "") == "abandon_survey"
             and proposed.get("liveness_fallback")
+            and liveness.get("exhausted")
+            and state.get("survey_abandon_required")
         )
+        if (
+            str(proposed.get("verb") or "") == "abandon_survey"
+            and not is_fallback
+            and not state.get("survey_abandon_required")
+        ):
+            logger.warning(
+                "SURVEY_ABANDON_REJECTED %s",
+                json.dumps({
+                    "event": "survey_abandon_rejected",
+                    "run_id": state.get("run_id", ""),
+                    "survey_attempt_id": current_attempt,
+                    "classification": "recovery_options_available",
+                    "logical_state_id": current_logical,
+                    "no_progress_cycles": liveness.get("no_progress_cycles", 0),
+                    "recoveries_since_progress": liveness.get(
+                        "recovery_attempts_since_progress", 0
+                    ),
+                    "rollbacks_since_progress": liveness.get(
+                        "rollbacks_since_progress", 0
+                    ),
+                }, separators=(",", ":")),
+            )
+            return {
+                "overwatch_verdict": "retry",
+                "proposed_action": None,
+                "action_outcome": "SURVEY_ABANDON_NOT_AUTHORIZED",
+                "correction_context": (
+                    "The current survey has not reached a verified terminal state and its "
+                    "bounded recovery tactics are not exhausted. Inspect the fresh page, "
+                    "diagnose the blocker, and choose a different grounded tactic."
+                ),
+            }
         if current_attempt and proposal_attempt != current_attempt:
             return {
                 "overwatch_verdict": "retry",
@@ -443,9 +477,17 @@ async def overwatch_node(state: dict[str, Any], page, critic, action_verifier=No
             verb == "click"
             and not element_id
             and proposed.get("vision_coords")
-            and proposed.get("coord_validated")
+            and (
+                proposed.get("coord_validated")
+                or (
+                    proposed.get("coord_validation_deferred")
+                    and float(proposed.get("vision_confidence", 0.0) or 0.0) >= 0.90
+                )
+            )
             and proposed.get("x") is not None
             and proposed.get("y") is not None
+            and 0 <= float(proposed["x"]) <= 10000
+            and 0 <= float(proposed["y"]) <= 10000
         ):
             # A second, independent vision call has already verified this
             # non-DOM target. Requiring a nearby accessibility node here would
@@ -454,7 +496,11 @@ async def overwatch_node(state: dict[str, Any], page, critic, action_verifier=No
                 "grounded": True,
                 "x": float(proposed["x"]),
                 "y": float(proposed["y"]),
-                "reason": "independently vision-validated coordinates",
+                "reason": (
+                    "independently vision-validated coordinates"
+                    if proposed.get("coord_validated")
+                    else "high-confidence vision coordinates; validation deferred"
+                ),
             }
         else:
             from agent_first_browse.actions.tools import mcp_ground_action

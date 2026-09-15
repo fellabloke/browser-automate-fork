@@ -79,6 +79,7 @@ def _worker_prompt_limit() -> int:
 async def _validate_coord_click(
     invoke_fn, vision_chain, breaker, health_tracker,
     *, x: float, y: float, intended_target: str, objective: str,
+    liveness_kind: str = "vision",
 ) -> tuple[bool, str]:
     """Ask Vision to verify what is at (x, y) before clicking.
 
@@ -144,6 +145,7 @@ async def _validate_coord_click(
             timeout_seconds=VISION_MODEL_TIMEOUT_SECONDS,
             total_timeout_seconds=VISION_FAILOVER_BUDGET_SECONDS,
             timeout_cooldown_seconds=VISION_TIMEOUT_COOLDOWN_SECONDS,
+            _liveness_kind=liveness_kind,
         )
         if result is None:
             return False, "vision validation returned None"
@@ -163,6 +165,48 @@ async def _validate_coord_click(
     except Exception as e:
         logger.warning("coord validation error: %s", str(e)[:120])
         return False, f"validation error: {str(e)[:80]}"
+
+
+def apply_coordinate_validation_result(
+    proposed: dict[str, Any],
+    results: list[tuple[bool, str]],
+) -> tuple[dict[str, Any], bool]:
+    """Apply validation without confusing an unavailable validator with a mismatch."""
+    action = dict(proposed)
+    if not results:
+        return action, False
+    if all(item[0] for item in results):
+        action["coord_validated"] = True
+        action["coord_validation_deferred"] = False
+        return action, True
+
+    reasons = " ".join(str(reason).upper() for _valid, reason in results)
+    unavailable = any(token in reasons for token in (
+        "MODEL_BUDGET_EXHAUSTED", "TIMEOUT", "NO VISION CHAIN",
+        "SCREENSHOT FAILED", "VISION VALIDATION RETURNED NONE",
+    ))
+    confidence = float(action.get("vision_confidence", 0.0) or 0.0)
+    if unavailable and confidence >= 0.90:
+        # The first vision call is still the source of the target.  A second
+        # call is a safety check; provider exhaustion is not evidence that the
+        # coordinate is wrong. Overwatch applies its own bounded coordinate
+        # safety checks before allowing this deferred action.
+        action["coord_validation_deferred"] = True
+        action["coord_validated"] = False
+        return action, True
+
+    if action.get("x") is not None and action.get("y") is not None:
+        action["x"] = None
+        action["y"] = None
+    if action.get("target_x") is not None and action.get("target_y") is not None:
+        action["target_x"] = None
+        action["target_y"] = None
+    action["vision_coords"] = False
+    action["coord_validated"] = False
+    action["coord_validation_deferred"] = False
+    return action, False
+
+
 async def invoke_worker(
     state: dict[str, Any],
     system_prompt: str,
@@ -232,14 +276,13 @@ async def invoke_worker(
         nonlocal model_wait_seconds, liveness, run_liveness, text_model_calls_this_worker
         if liveness_controller is not None and liveness is not None and run_liveness is not None:
             explicit_kind = kwargs.pop("_liveness_kind", "")
-            is_vision_chain = bool(
-                explicit_kind == "vision"
-                or kwargs.get("base64_image")
-                or (args and vision_chain is not None and args[0] is vision_chain)
-            )
-            if is_vision_chain:
+            if explicit_kind in {"text", "correction", "vision"}:
+                kind = explicit_kind
+            elif kwargs.get("base64_image") or (
+                args and vision_chain is not None and args[0] is vision_chain
+            ):
                 kind = "vision"
-            elif explicit_kind == "correction" or text_model_calls_this_worker:
+            elif text_model_calls_this_worker:
                 kind = "correction"
             else:
                 kind = "text"
@@ -632,7 +675,9 @@ async def invoke_worker(
         "Observe the current screen, choose one concrete next action, predict its "
         "visible result, and verify it. Never repeat an ineffective action; if the "
         "screen is unclear or progress stalls, request a fresh vision consult and "
-        "change the tactic."
+        "change the tactic. Do not infer that a survey is incompletable from a loading "
+        "screen, a reused layout, one failed control, or uncertainty. Only the "
+        "authoritative verified terminal/exhaustion boundary may abandon a survey."
     )
     if prompt_profile and survey_handoff:
         runtime_system_prompt += "\n\n" + prompt_profile
@@ -842,15 +887,22 @@ async def invoke_worker(
     # asking another model what to do here often causes repeated retries.
     if survey_handoff and state.get("continuous_survey_mode"):
         try:
-            from agent_first_browse.survey.context import survey_failure_kind
+            from agent_first_browse.survey.context import (
+                survey_empty_page_failure_ready,
+                survey_failure_kind,
+            )
             failure_kind = survey_failure_kind(state.get("page_text", ""))
             home_url = str(state.get("survey_home_url") or "").strip()
             current_url = str(state.get("current_url") or "")
-            empty_survey_page = (
+            empty_survey_page = bool(
                 not str(state.get("page_text") or "").strip()
                 and not (state.get("selector_map") or {})
                 and current_url != home_url
-                and int(state.get("survey_empty_page_streak", 0) or 0) >= 2
+                and survey_empty_page_failure_ready(
+                    streak=int(state.get("survey_empty_page_streak", 0) or 0),
+                    since=float(state.get("survey_empty_page_since", 0.0) or 0.0),
+                    now=time.time(),
+                )
             )
             requested_home_return = bool(
                 decision.action_type == "goto"
@@ -963,11 +1015,14 @@ async def invoke_worker(
         try:
             from agent_first_browse.survey.context import (
                 popup_blocks_action,
+                failed_action_element_ids,
                 preferred_survey_offer_id,
                 survey_gate_violation,
             )
             popup_action = popup_blocks_action(
-                decision, state.get("selector_map", {}) or {}
+                decision,
+                state.get("selector_map", {}) or {},
+                excluded_ids=failed_action_element_ids(state.get("history")),
             )
             if popup_action and popup_action != decision.element_id:
                 blocked_target = decision.element_id
@@ -1644,25 +1699,25 @@ async def invoke_worker(
                     results = [await _validate_coord_click(
                         timed_invoke, vision_chain, breaker, health_tracker,
                         x=x, y=y, intended_target=target, objective=objective,
+                        liveness_kind="correction",
                     ) for x, y, target in checks]
-                    valid = all(item[0] for item in results)
                     reason = "; ".join(item[1] for item in results)
-                    if valid:
-                        proposed["coord_validated"] = True
+                    proposed, valid = apply_coordinate_validation_result(
+                        proposed, results,
+                    )
+                    if valid and proposed.get("coord_validation_deferred"):
+                        logger.warning(
+                            "👁️⚠️ Coordinate validation unavailable; preserving "
+                            "high-confidence target for bounded execution: %s",
+                            reason[:120],
+                        )
+                    elif valid:
                         logger.info("👁️✅ Coordinate target(s) validated: %s", reason[:120])
                     else:
                         logger.warning(
                             "👁️❌ Coordinate target rejected: %s — dropping coordinate action",
                             reason[:80],
                         )
-                        if has_source_coords:
-                            proposed["x"] = None
-                            proposed["y"] = None
-                        if has_target_coords:
-                            proposed["target_x"] = None
-                            proposed["target_y"] = None
-                        proposed["vision_coords"] = False
-                        proposed["coord_validated"] = False
                         vision_resolved = False
                 except Exception as val_err:  # noqa: BLE001
                     logger.warning("coord validation failed (non-fatal): %s", val_err)

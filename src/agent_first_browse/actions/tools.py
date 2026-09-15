@@ -45,15 +45,17 @@ _SELECTOR_MAP: dict[str, dict] = {}
 _KNOWN_PAGE_IDS: set[int] = set()
 _CRASHED_PAGE_IDS: set[int] = set()
 _WATCHED_PAGE_IDS: set[int] = set()
+_MANDATORY_BLACKLISTED_SURVEY_URLS = ("https://welcome.eu.walr.com",)
 
 
 def is_blacklisted_survey_url(url: str) -> bool:
     """Return whether a survey destination must never remain open."""
-    raw = os.getenv("SURVEY_BLACKLISTED_URLS", "https://welcome.eu.walr.com")
+    configured = os.getenv("SURVEY_BLACKLISTED_URLS", "")
+    raw_items = [*_MANDATORY_BLACKLISTED_SURVEY_URLS, configured]
     host = (urlparse(str(url or "")).hostname or "").lower().removeprefix("www.")
     if not host:
         return False
-    for item in re.split(r"[,;\n]+", raw):
+    for item in re.split(r"[,;\n]+", ",".join(raw_items)):
         blocked_host = (urlparse(item.strip()).hostname or "").lower().removeprefix("www.")
         if blocked_host and (host == blocked_host or host.endswith("." + blocked_host)):
             return True
@@ -84,9 +86,19 @@ def _watch_page(page) -> None:
 
 
 def set_page(page) -> None:
-    """Inject the live Playwright page reference (called once at startup)."""
-    global _PAGE, _KNOWN_PAGE_IDS
+    """Inject the live page and reset all page-scoped interaction state.
+
+    ``mcp_tools`` is imported once by the process, so a second run in the
+    same Python process must not inherit selector maps, crash markers, or page
+    discovery state from the previous browser session.  Those are execution
+    caches, not durable knowledge.
+    """
+    global _PAGE, _SELECTOR_MAP, _KNOWN_PAGE_IDS, _CRASHED_PAGE_IDS, _WATCHED_PAGE_IDS
     _PAGE = page
+    _SELECTOR_MAP = {}
+    _CRASHED_PAGE_IDS = set()
+    _KNOWN_PAGE_IDS = set()
+    _WATCHED_PAGE_IDS = set()
     try:
         _KNOWN_PAGE_IDS = {id(p) for p in page.context.pages}
         for candidate in page.context.pages:
@@ -1504,6 +1516,25 @@ async def mcp_wait(ms: int = 800) -> dict:
 #  Tool: Login State Detection
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def login_evidence_vote(
+    *, has_credential_control: bool, has_auth_form: bool, auth_route: bool,
+) -> tuple[bool, int]:
+    """Require two independent auth signals before rotating a survey provider.
+
+    A lone email/password-like control is common in public dashboards and is
+    not proof that the current page is a login wall. An actual auth form is a
+    strong vote; otherwise a credential control must agree with an auth route.
+    """
+    score = (
+        2 if has_auth_form else
+        int(bool(has_credential_control)) + int(bool(auth_route))
+    )
+    confirmed = bool(has_auth_form) or (
+        bool(has_credential_control) and bool(auth_route)
+    )
+    return confirmed, score
+
+
 async def mcp_detect_login() -> dict:
     """Detect login state of the current page.
 
@@ -1513,33 +1544,68 @@ async def mcp_detect_login() -> dict:
     try:
         login_state = await asyncio.wait_for(page.evaluate("""
         () => {
+            const visible = (el) => {
+                if (!el) return false;
+                const style = window.getComputedStyle(el);
+                const rect = el.getBoundingClientRect();
+                return style.display !== 'none'
+                    && style.visibility !== 'hidden'
+                    && Number(style.opacity || 1) > 0
+                    && rect.width > 0 && rect.height > 0;
+            };
             const hasProfile = !!document.querySelector(
                 '[aria-label*="profile" i], [aria-label*="account" i], '
                 + 'img[alt*="avatar" i], img[alt*="profile" i], '
                 + '[data-testid*="profile" i], [data-testid*="user" i], '
                 + '.user-menu, .profile-menu, #user-nav'
             );
-            let hasLoginForm = !!document.querySelector(
-                'input[type="password"], '
-                + 'form[action*="login" i], form[action*="signin" i]'
+            const authRoute = /(?:login|sign[ -]?in|signin|auth)/i.test(
+                window.location.pathname || ''
             );
-            if (!hasLoginForm) {
+            const hasCredentialControl = [...document.querySelectorAll(
+                'input[type="password"], input[type="email"], input[name*="user" i], '
+                + 'input[name*="email" i]'
+            )].some(visible);
+            const hasAuthForm = [...document.querySelectorAll('form')].some((form) => {
+                if (!visible(form)) return false;
+                const action = form.getAttribute('action') || '';
+                return /(?:login|sign[ -]?in|signin|auth)/i.test(action)
+                    && [...form.querySelectorAll('input,button')].some(visible);
+            });
+            let hasLoginForm = hasCredentialControl || hasAuthForm;
+            // A public dashboard often has a navigation link labelled
+            // "Sign in". That is not an authentication wall and must not
+            // rotate away from visible survey offers. Only use a button/link
+            // label as evidence when the URL itself is an auth route.
+            if (!hasLoginForm && authRoute) {
                 const buttons = document.querySelectorAll('button, a[role="button"], input[type="submit"]');
                 for (const btn of buttons) {
                     const txt = (btn.textContent || '').trim().toLowerCase();
-                    if (['sign in', 'log in', 'login', 'signin'].includes(txt)) {
+                    if (visible(btn) && ['sign in', 'log in', 'login', 'signin'].includes(txt)) {
                         hasLoginForm = true;
                         break;
                     }
                 }
             }
-            return { hasProfile, hasLoginForm };
+            return { hasProfile, hasLoginForm, hasCredentialControl,
+                hasAuthForm, authRoute };
         }
         """), timeout=5.0)
 
+        confirmed, evidence_score = login_evidence_vote(
+            has_credential_control=login_state.get("hasCredentialControl", False),
+            has_auth_form=login_state.get("hasAuthForm", False),
+            auth_route=login_state.get("authRoute", False),
+        )
         return {
             "logged_in": login_state.get("hasProfile", False),
-            "has_login_form": login_state.get("hasLoginForm", False),
+            "has_login_form": confirmed,
+            "login_evidence_score": evidence_score,
+            "login_evidence": {
+                "credential_control": bool(login_state.get("hasCredentialControl")),
+                "auth_form": bool(login_state.get("hasAuthForm")),
+                "auth_route": bool(login_state.get("authRoute")),
+            },
         }
     except Exception:
         return {"logged_in": False, "has_login_form": False}

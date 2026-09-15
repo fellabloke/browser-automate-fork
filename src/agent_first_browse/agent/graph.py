@@ -8,7 +8,8 @@ Key architectural properties:
   1. TYPED STATE: BrainState flows through every node
   2. CHECKPOINTING: SqliteSaver persists state at every super-step
   3. CONDITIONAL EDGES: MoE routing + verdict-based branching
-  4. CYCLES: retry/rollback/replan loops with bounded iteration
+  4. CYCLES: bounded per-attempt retry/rollback/replan with indefinite
+     continuous-session continuation
   5. AUDIT TRAIL: every step is logged and replayable
 
 The graph does NOT spawn multiple agents. It uses a single LLM failover
@@ -66,6 +67,24 @@ _DREAMER = None
 _PRM_CRITIC = None
 _SKILL_MEM = None
 _DISPLAY_SETUP_ACTIVE = False
+
+
+def _continuous_run_liveness(run_liveness, *, now: float):
+    """Keep continuous sessions alive across rolling run-level guard windows."""
+    from agent_first_browse.survey.liveness import SurveyLivenessController
+
+    controller = SurveyLivenessController()
+    checked = controller.check_run(run_liveness, now=now)
+    if not checked.exhausted:
+        return checked
+    reason = checked.exhaustion_reason.value if checked.exhaustion_reason else "unknown"
+    reopened = controller.reopen_continuous_window(checked, now=now)
+    logger.warning(
+        "SURVEY_RUN_LIVENESS_WINDOW_REOPENED reason=%s failed_offers=%d",
+        reason,
+        len(reopened.failed_offers),
+    )
+    return reopened
 
 
 async def _sync_active_page(fallback_url: str = "", *, force_recovery: bool = False):
@@ -334,7 +353,13 @@ async def planner_node(state: BrainState) -> dict:
 
     # Retrieve skill context
     skill_context = ""
-    if _SKILL_MEM:
+    persisted_survey_cognition = False
+    try:
+        from agent_first_browse.survey.context import survey_persisted_cognition_enabled
+        persisted_survey_cognition = survey_persisted_cognition_enabled()
+    except Exception:
+        persisted_survey_cognition = False
+    if _SKILL_MEM and (not state.continuous_survey_mode or persisted_survey_cognition):
         try:
             domain = state.task_domain
             relevant = _SKILL_MEM.retrieve_relevant(objective, domain=domain)
@@ -343,6 +368,8 @@ async def planner_node(state: BrainState) -> dict:
                 logger.info("🧠 SkillMemory: %d workflows injected", len(relevant))
         except Exception as e:
             logger.warning("SkillMemory retrieval failed: %s", e)
+    elif _SKILL_MEM and state.continuous_survey_mode:
+        logger.info("🧼 Fresh survey cognition: prior-run SkillMemory not injected")
 
     logger.info("📋 Plan (%d steps): %s", len(plan_steps),
                 " → ".join(s["desc"][:40] for s in plan_steps))
@@ -376,9 +403,10 @@ def _survey_provider_authentication_updates(
     *,
     current_url: str,
     has_login_form: bool,
+    has_survey_offers: bool = False,
 ) -> dict[str, Any]:
     """Rotate or stop when a provider requires credentials unavailable to the agent."""
-    if not state.continuous_survey_mode or not has_login_form:
+    if not state.continuous_survey_mode or not has_login_form or has_survey_offers:
         return {}
 
     from urllib.parse import urlsplit
@@ -393,16 +421,30 @@ def _survey_provider_authentication_updates(
         return {}
 
     providers = list(state.survey_provider_urls or [])
-    current_index = min(
-        max(0, int(state.survey_provider_index or 0)),
-        max(0, len(providers) - 1),
-    )
-    alternatives = [
-        providers[(current_index + offset) % len(providers)]
-        for offset in range(1, len(providers) + 1)
-        if provider_host(providers[(current_index + offset) % len(providers)])
-        != blocked_provider
+    auth_failures = list(state.survey_provider_auth_failures or [])
+    if blocked_provider not in auth_failures:
+        auth_failures.append(blocked_provider)
+    eligible_providers = [
+        url for url in providers
+        if provider_host(url) not in set(auth_failures)
     ]
+    alternatives: list[str] = []
+    if eligible_providers:
+        try:
+            from agent_first_browse.survey.outcomes import choose_survey_provider_index
+
+            next_index = choose_survey_provider_index(
+                eligible_providers,
+                pending_failure=True,
+            )
+            alternatives.append(eligible_providers[next_index])
+        except Exception as exc:  # noqa: BLE001 - ordered rotation remains safe fallback
+            logger.debug("Provider outcome rotation unavailable: %s", exc)
+    if not alternatives:
+        alternatives = [
+            provider for provider in providers
+            if provider_host(provider) not in set(auth_failures)
+        ]
     run_liveness = state.survey_run_liveness.model_copy(deep=True)
     if alternatives:
         outcome = "ROTATE_PROVIDER"
@@ -411,6 +453,7 @@ def _survey_provider_authentication_updates(
             "survey_abandon_required": True,
             "survey_boundary_reason": "provider_rotated:authentication_required",
             "survey_boundary_target_url": alternatives[0],
+            "survey_provider_auth_failures": auth_failures,
             "survey_run_liveness": run_liveness,
         }
     else:
@@ -420,6 +463,7 @@ def _survey_provider_authentication_updates(
         updates = {
             "next_node": "finalize",
             "survey_abandon_required": False,
+            "survey_provider_auth_failures": auth_failures,
             "survey_run_liveness": run_liveness,
             "done_evidence": (
                 f"Provider authentication is required for {blocked_provider}; "
@@ -438,6 +482,7 @@ def _survey_provider_authentication_updates(
             "provider": blocked_provider,
             "route": canonical_survey_url(current_url),
             "configured_provider_count": len(providers),
+            "failed_provider_count": len(auth_failures),
             "outcome": outcome,
             "next_provider": provider_host(alternatives[0]) if alternatives else "",
         }, separators=(",", ":")),
@@ -448,22 +493,24 @@ def _survey_provider_authentication_updates(
 async def perceive_node(state: BrainState) -> dict:
     """Extract DOM, detect login state, update page FSM."""
     if state.continuous_survey_mode:
-        from agent_first_browse.survey.liveness import SurveyLivenessController
-
-        liveness_controller = SurveyLivenessController()
-        checked_run = liveness_controller.check_run(
+        checked_run = _continuous_run_liveness(
             state.survey_run_liveness, now=time.time()
         )
         if checked_run.exhausted:
             return {
-                "next_node": "finalize",
+                "next_node": "recovery",
                 "survey_run_liveness": checked_run,
             }
-        checked = liveness_controller.check_attempt(state.survey_liveness, now=time.time())
+        # Do not apply a stale wall-clock timeout before reading the browser.
+        # The preceding action may just have opened a new question; fresh
+        # perception must get the opportunity to verify that progress first.
+        # An already-exhausted attempt still routes directly to its boundary.
+        checked = state.survey_liveness
         if state.survey_liveness.survey_attempt_id and checked.exhausted:
             return {
                 "next_node": "survey_fallback",
                 "survey_liveness": checked,
+                "survey_run_liveness": checked_run,
                 "survey_abandon_required": True,
                 "survey_boundary_reason": f"SURVEY_ATTEMPT_EXHAUSTED:{checked.exhaustion_reason.value}",
                 "survey_boundary_target_url": state.survey_home_url,
@@ -603,10 +650,18 @@ async def perceive_node(state: BrainState) -> dict:
     )
     survey_home_url = state.survey_home_url or configured_provider_home
     empty_page_streak = state.survey_empty_page_streak
+    empty_page_since = float(state.survey_empty_page_since or 0.0)
     if state.continuous_survey_mode and current_url != survey_home_url:
-        empty_page_streak = empty_page_streak + 1 if not page_text.strip() and not selector_map else 0
+        if not page_text.strip() and not selector_map:
+            empty_page_streak += 1
+            if empty_page_since <= 0:
+                empty_page_since = time.time()
+        else:
+            empty_page_streak = 0
+            empty_page_since = 0.0
     else:
         empty_page_streak = 0
+        empty_page_since = 0.0
     survey_offers_present = False
     if state.continuous_survey_mode:
         try:
@@ -620,14 +675,21 @@ async def perceive_node(state: BrainState) -> dict:
     # Dashboard navigation is a separate stall class from an unchanged survey
     # question. Offer lists often mutate enough to reset same_url/fingerprint
     # tracking while the agent keeps clicking inert cards for dozens of turns.
-    # Count dashboard perception turns independently and rotate before that can
-    # consume the whole run.
+    # Count only grounded offer clicks that produced no verified effect. Merely
+    # observing selectable offers is not failure evidence and cannot rotate the
+    # provider.
     dashboard_stall_steps = int(state.survey_dashboard_stall_steps or 0)
     dashboard_stall_since = float(state.survey_dashboard_stall_since or 0.0)
     if survey_offers_present:
-        dashboard_stall_steps += 1
-        if dashboard_stall_since <= 0:
+        from agent_first_browse.survey.context import survey_dashboard_failure_count
+
+        dashboard_stall_steps = survey_dashboard_failure_count(
+            list(state.history or []), current_url
+        )
+        if dashboard_stall_steps > 0 and dashboard_stall_since <= 0:
             dashboard_stall_since = time.time()
+        elif dashboard_stall_steps == 0:
+            dashboard_stall_since = 0.0
     else:
         dashboard_stall_steps = 0
         dashboard_stall_since = 0.0
@@ -776,12 +838,17 @@ async def perceive_node(state: BrainState) -> dict:
             )
             if external_survey_route and not failure_kind:
                 provider_question_started = True
+            from agent_first_browse.survey.context import survey_empty_page_failure_ready
             if (
                 not failure_kind
                 and not unsupported_kind
                 and not page_text.strip()
                 and not selector_map
-                and empty_page_streak >= 2
+                and survey_empty_page_failure_ready(
+                    streak=empty_page_streak,
+                    since=empty_page_since,
+                    now=time.time(),
+                )
             ):
                 failure_kind = "load_failed"
 
@@ -955,7 +1022,7 @@ async def perceive_node(state: BrainState) -> dict:
                 run_liveness.started_at = observed_at
             if run_liveness.last_completion_at <= 0:
                 run_liveness.last_completion_at = observed_at
-            run_liveness = controller.check_run(run_liveness, now=observed_at)
+            run_liveness = _continuous_run_liveness(run_liveness, now=observed_at)
             liveness = state.survey_liveness
             provider = liveness.provider or (
                 urlsplit(survey_home_url or configured_provider_home or current_url).hostname or ""
@@ -973,6 +1040,10 @@ async def perceive_node(state: BrainState) -> dict:
                     offer_fingerprint="",
                     now=observed_at,
                 )
+            liveness = controller.exclude_external_wait(
+                liveness,
+                seconds=float(state.survey_model_wait_seconds or 0.0),
+            )
             logical_state = logical_survey_state_id(
                 provider=provider,
                 survey_attempt_id=liveness.survey_attempt_id,
@@ -1087,6 +1158,12 @@ async def perceive_node(state: BrainState) -> dict:
     # Login detection
     login_result = await mcp_tools.mcp_detect_login()
     login_detected = login_result.get("logged_in", False)
+    logger.info(
+        "🔐 Login evidence vote: confirmed=%s score=%s evidence=%s",
+        bool(login_result.get("has_login_form")),
+        login_result.get("login_evidence_score", 0),
+        json.dumps(login_result.get("login_evidence", {}), sort_keys=True),
+    )
     if login_detected:
         logger.info("🔑 Login detected: profile=True")
     auth_state = state.model_copy(update={
@@ -1098,9 +1175,16 @@ async def perceive_node(state: BrainState) -> dict:
         auth_state,
         current_url=current_url,
         has_login_form=bool(login_result.get("has_login_form") and not login_detected),
+        has_survey_offers=survey_offers_present,
     )
     if auth_updates:
         liveness_updates["survey_run_liveness"] = auth_updates["survey_run_liveness"]
+        auth_failures = list(
+            auth_updates.get(
+                "survey_provider_auth_failures",
+                state.survey_provider_auth_failures,
+            )
+        )
         if auth_updates.get("survey_abandon_required"):
             provider_rotate_required = True
             abandon_required = True
@@ -1221,8 +1305,12 @@ async def perceive_node(state: BrainState) -> dict:
         "survey_audio_attempts": survey_audio_attempts,
         "survey_home_url": survey_home_url,
         "survey_empty_page_streak": empty_page_streak,
+        "survey_empty_page_since": empty_page_since,
         "survey_provider_urls": survey_provider_urls,
         "survey_provider_index": survey_provider_index,
+        "survey_provider_auth_failures": locals().get(
+            "auth_failures", list(state.survey_provider_auth_failures or [])
+        ),
         "survey_provider_question_started": provider_question_started,
         "survey_dashboard_stall_steps": dashboard_stall_steps,
         "survey_dashboard_stall_since": dashboard_stall_since,
@@ -1321,13 +1409,16 @@ def router_node(state: BrainState) -> dict:
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def _bind_proposal_to_liveness(state: BrainState, updates: dict[str, Any]) -> dict[str, Any]:
-    """Stamp the snapshot/attempt identity after every possible worker path."""
+    """Stamp snapshot/attempt identity and bind grounded offer selections."""
     proposed = updates.get("proposed_action")
     if not isinstance(proposed, dict):
         return updates
-    liveness = updates.get("survey_liveness") or state.survey_liveness
-    if hasattr(liveness, "model_dump"):
-        liveness = liveness.model_dump(mode="json")
+    liveness_state = updates.get("survey_liveness") or state.survey_liveness
+    liveness = (
+        liveness_state.model_dump(mode="json")
+        if hasattr(liveness_state, "model_dump")
+        else liveness_state
+    )
     proposed = {
         **proposed,
         "snapshot_revision": str(proposed.get("snapshot_revision") or state.snapshot_revision),
@@ -1340,7 +1431,80 @@ def _bind_proposal_to_liveness(state: BrainState, updates: dict[str, Any]) -> di
             proposed.get("logical_state_id") or liveness.get("logical_state_id") or ""
         ),
     }
-    return {**updates, "proposed_action": proposed}
+    bound_updates = {**updates, "proposed_action": proposed}
+    is_offer_selection = (
+        state.continuous_survey_mode
+        and str(proposed.get("verb") or "").lower() == "click"
+        and str(proposed.get("answer_basis") or "").lower() == "reward_per_minute"
+    )
+    if not is_offer_selection:
+        return bound_updates
+
+    proposed["survey_stage"] = "offer_selection"
+    element_id = str(proposed.get("element_id") or "")
+    try:
+        from urllib.parse import urlsplit
+
+        from agent_first_browse.survey.context import rank_survey_offers
+        from agent_first_browse.survey.liveness import (
+            SurveyLivenessController,
+            SurveyLivenessState,
+            SurveyRunLivenessState,
+            survey_offer_fingerprint,
+        )
+
+        grounded_offer = next(
+            (
+                offer
+                for offer in rank_survey_offers(state.selector_map or {})
+                if offer.element_id == element_id
+            ),
+            None,
+        )
+        grounded_identity = grounded_offer.text if grounded_offer is not None else ""
+        provider = urlsplit(state.survey_home_url or state.current_url).hostname or ""
+        if not grounded_identity:
+            current_element = (state.selector_map or {}).get(element_id, {})
+            grounded_identity = next(
+                (
+                    str(current_element.get(key) or "").strip()
+                    for key in ("text", "aria_label", "name", "label")
+                    if str(current_element.get(key) or "").strip()
+                ),
+                "",
+            )
+        if not grounded_identity:
+            logger.warning(
+                "SURVEY_OFFER_SELECTION_EVENT %s",
+                json.dumps({
+                    "event": "survey_offer_selection",
+                    "run_id": state.run_id,
+                    "survey_attempt_id": proposed["survey_attempt_id"],
+                    "provider": provider,
+                    "stage": "offer_selection",
+                    "outcome": "grounding_failed",
+                    "element_id": element_id,
+                    "snapshot_revision": state.snapshot_revision,
+                }, separators=(",", ":")),
+            )
+            return bound_updates
+        offer_fingerprint = survey_offer_fingerprint(provider, grounded_identity)
+        proposed["survey_offer_fingerprint"] = offer_fingerprint
+        attempt = SurveyLivenessState.model_validate(liveness_state)
+        run_state = SurveyRunLivenessState.model_validate(
+            updates.get("survey_run_liveness") or state.survey_run_liveness
+        )
+        attempt, run_state = SurveyLivenessController().bind_offer(
+            attempt,
+            run_state,
+            provider=provider,
+            offer_fingerprint=offer_fingerprint,
+        )
+        bound_updates["survey_liveness"] = attempt
+        bound_updates["survey_run_liveness"] = run_state
+    except Exception as exc:  # noqa: BLE001 - leave proposal verification-safe
+        logger.warning("Grounded survey offer binding failed: %s", exc)
+    return bound_updates
 
 async def navigator_worker(state: BrainState) -> dict:
     """Navigation specialist — goto, scroll, wait."""
@@ -1400,6 +1564,48 @@ async def survey_fallback_worker(state: BrainState) -> dict:
     """Propose the sole permitted action after attempt liveness exhaustion."""
     liveness = state.survey_liveness
     target = str(state.survey_home_url or state.survey_boundary_target_url or "")
+    reason = (
+        liveness.exhaustion_reason.value
+        if liveness.exhaustion_reason else "HARD_LIVENESS_BREAKER"
+    )
+    boundary_reason = f"SURVEY_ATTEMPT_EXHAUSTED:{reason}"
+
+    # If liveness expired on the provider dashboard before an offer was ever
+    # entered, returning to that same dashboard creates a fresh attempt around
+    # the same inert card. Advance to the next configured provider instead.
+    # Failures after entering a real offer still return to their owning panel,
+    # where run-scoped offer suppression can select another survey safely.
+    providers = list(state.survey_provider_urls or [])
+    if len(providers) > 1 and not liveness.survey_offer_id:
+        from agent_first_browse.survey.context import canonical_survey_url
+
+        current_url = canonical_survey_url(state.current_url)
+        provider_home = canonical_survey_url(state.survey_home_url)
+        if current_url and provider_home and current_url == provider_home:
+            current_index = min(
+                max(0, int(state.survey_provider_index or 0)),
+                len(providers) - 1,
+            )
+            for offset in range(1, len(providers)):
+                candidate_index = (current_index + offset) % len(providers)
+                candidate = str(providers[candidate_index] or "")
+                if canonical_survey_url(candidate) != provider_home:
+                    target = candidate
+                    boundary_reason = (
+                        f"provider_rotated:dashboard_attempt_exhausted:{reason.lower()}"
+                    )
+                    logger.warning(
+                        "SURVEY_PROVIDER_ROTATION_EVENT %s",
+                        json.dumps({
+                            "event": "survey_provider_rotated",
+                            "reason": "dashboard_attempt_exhausted",
+                            "exhaustion_reason": reason,
+                            "from_index": current_index,
+                            "to_index": candidate_index,
+                            "configured_provider_count": len(providers),
+                        }, separators=(",", ":")),
+                    )
+                    break
     if not target:
         from agent_first_browse.survey.liveness import ExhaustionReason
 
@@ -1413,9 +1619,21 @@ async def survey_fallback_worker(state: BrainState) -> dict:
             "correction_context": "No trusted provider boundary is available.",
             "survey_run_liveness": run_liveness,
         }
-    reason = (
-        liveness.exhaustion_reason.value
-        if liveness.exhaustion_reason else "HARD_LIVENESS_BREAKER"
+    logger.warning(
+        "SURVEY_ABANDON_AUTHORIZED %s",
+        json.dumps({
+            "event": "survey_abandon_authorized",
+            "run_id": state.run_id,
+            "survey_attempt_id": liveness.survey_attempt_id,
+            "classification": "recovery_options_exhausted",
+            "exhaustion_reason": reason,
+            "no_progress_cycles": liveness.no_progress_cycles,
+            "model_calls_since_progress": liveness.total_model_calls_since_progress,
+            "recoveries_since_progress": liveness.recovery_attempts_since_progress,
+            "rollbacks_since_progress": liveness.rollbacks_since_progress,
+            "observed_state_count": len(liveness.state_history),
+            "failed_action_count": len(liveness.held_action_signatures),
+        }, separators=(",", ":")),
     )
     return {
         "proposed_action": {
@@ -1423,20 +1641,20 @@ async def survey_fallback_worker(state: BrainState) -> dict:
             "element_id": None,
             "target_name": "survey provider dashboard",
             "url": target,
-            "rationale": "The authoritative survey liveness budget is exhausted.",
-            "reasoning": "Close the failed survey and restore the trusted provider boundary.",
+            "rationale": "The authoritative bounded recovery options are exhausted.",
+            "reasoning": "Restore the trusted provider boundary after verified recovery exhaustion.",
             "expected_change": "Fresh provider dashboard evidence is visible.",
             "risk_level": "REVERSIBLE",
             "reversible": True,
             "answer_basis": "page_navigation",
-            "survey_boundary_reason": f"SURVEY_ATTEMPT_EXHAUSTED:{reason}",
+            "survey_boundary_reason": boundary_reason,
             "survey_attempt_id": liveness.survey_attempt_id or state.survey_attempt_id,
             "logical_state_id": liveness.logical_state_id,
             "snapshot_revision": state.snapshot_revision,
             "liveness_fallback": True,
         },
         "survey_abandon_required": True,
-        "survey_boundary_reason": f"SURVEY_ATTEMPT_EXHAUSTED:{reason}",
+        "survey_boundary_reason": boundary_reason,
         "survey_boundary_target_url": target,
     }
 
@@ -1494,7 +1712,25 @@ def _apply_overwatch_liveness(
         latest_history[0].get("survey_transition_verified")
         or latest_history[0].get("survey_completion_verified")
     )
-    if not verified_transition:
+    offer_selection = (
+        action == "click"
+        and str(proposed.get("survey_stage") or "") == "offer_selection"
+        and bool(proposed.get("survey_offer_fingerprint"))
+    )
+    execution_attempted = int(
+        updates.get("total_actions", state.total_actions) or 0
+    ) > int(state.total_actions or 0)
+    execution_verified = bool(
+        str(updates.get("action_outcome") or "").lstrip().startswith("→ OK")
+        and str(updates.get("overwatch_verdict") or "pass") == "pass"
+    )
+    failed_offer_selection = (
+        offer_selection
+        and execution_attempted
+        and not verified_transition
+        and not execution_verified
+    )
+    if not verified_transition and not (offer_selection and execution_verified):
         liveness = controller.record_outcome(
             liveness,
             action=action,
@@ -1503,6 +1739,13 @@ def _apply_overwatch_liveness(
             snapshot_revision=state.snapshot_revision,
             now=observed_at,
         )
+        if failed_offer_selection:
+            run_liveness = controller.quarantine_offer(
+                liveness,
+                run_liveness,
+                failure_reason=outcome,
+                now=observed_at,
+            )
     else:
         liveness = controller.mark_verified_progress(
             liveness, now=observed_at, step=state.step_number + 1
@@ -1511,6 +1754,47 @@ def _apply_overwatch_liveness(
             liveness, run_liveness = controller.complete_attempt(
                 liveness, run_liveness, now=observed_at
             )
+
+    if offer_selection:
+        logger.info(
+            "SURVEY_OFFER_SELECTION_EVENT %s",
+            json.dumps({
+                "event": "survey_offer_selection",
+                "run_id": run_liveness.run_id,
+                "survey_attempt_id": liveness.survey_attempt_id,
+                "provider": liveness.provider,
+                "offer_fingerprint": liveness.survey_offer_id,
+                "snapshot_revision": state.snapshot_revision,
+                "element_id": element_id,
+                "stage": "offer_selection",
+                "outcome": (
+                    "survey_entry_verified"
+                    if verified_transition
+                    else (
+                        "offer_selection_progress_pending"
+                        if execution_verified
+                        else (
+                            "offer_selection_no_effect"
+                            if execution_attempted else "offer_selection_rejected"
+                        )
+                    )
+                ),
+                "outcome_class": (
+                    "VERIFIED_PROGRESS"
+                    if verified_transition
+                    else (
+                        "ENTRY_SETTLING"
+                        if execution_verified
+                        else (
+                            liveness.outcome_history[-1]
+                            if liveness.outcome_history else "UNKNOWN"
+                        )
+                    )
+                ),
+                "execution_attempted": execution_attempted,
+                "offer_suppressed": failed_offer_selection,
+            }, separators=(",", ":")),
+        )
 
     if action == "abandon_survey":
         target = str(proposed.get("url") or "")
@@ -1526,6 +1810,10 @@ def _apply_overwatch_liveness(
                 liveness, run_liveness, now=observed_at
             )
             liveness.provider_boundary_verified = boundary_verified
+            if boundary_verified:
+                run_liveness = _continuous_run_liveness(
+                    run_liveness, now=observed_at
+                )
         if proposed.get("liveness_fallback") and not boundary_verified:
             run_liveness.exhausted = True
             run_liveness.exhaustion_reason = ExhaustionReason.RUN_LIVENESS_EXHAUSTED
@@ -1739,18 +2027,32 @@ async def commit_node(state: BrainState) -> dict:
                     offer_identity = grounded_offer.text
             except Exception as exc:  # noqa: BLE001 - target label remains a safe fallback
                 logger.debug("Grounded survey offer identity unavailable: %s", exc)
-            offer_fingerprint = survey_offer_fingerprint(
-                provider, offer_identity
-            )
+            offer_fingerprint = str(
+                committed_action.get("survey_offer_fingerprint") or ""
+            ) or survey_offer_fingerprint(provider, offer_identity)
             run_liveness = state.survey_run_liveness.model_copy(deep=True)
             if not run_liveness.run_id:
                 run_liveness.run_id = state.run_id
-            attempt_liveness, run_liveness = SurveyLivenessController().start_attempt(
-                run_liveness,
-                provider=provider,
-                offer_fingerprint=offer_fingerprint,
-                now=time.time(),
-            )
+            liveness_controller = SurveyLivenessController()
+            prebound_attempt = state.survey_liveness
+            if (
+                prebound_attempt.survey_attempt_id
+                and prebound_attempt.survey_offer_id == offer_fingerprint
+                and not prebound_attempt.exhausted
+                and not prebound_attempt.abandoned
+            ):
+                attempt_liveness = liveness_controller.mark_verified_progress(
+                    prebound_attempt,
+                    now=time.time(),
+                    step=state.step_number + 1,
+                )
+            else:
+                attempt_liveness, run_liveness = liveness_controller.start_attempt(
+                    run_liveness,
+                    provider=provider,
+                    offer_fingerprint=offer_fingerprint,
+                    now=time.time(),
+                )
             updates["survey_attempt_id"] = attempt_liveness.survey_attempt_id
             updates["survey_liveness"] = attempt_liveness
             updates["survey_run_liveness"] = run_liveness
@@ -2060,11 +2362,18 @@ async def rollback_node(state: BrainState) -> dict:
           updating `strategy` + adding the lesson as a belief, resetting the
           ladder, then continuing (→ perceive); or
       (b) lets the ladder's current directive stand and continues (→ perceive).
-    Bounded by MAX_RESTRATEGIZE; the existing error_count→recovery→finalize path
-    still guarantees termination.
+    Bounded by MAX_RESTRATEGIZE for one attempt. Continuous survey mode routes
+    exhausted run windows back through recovery; it does not autonomously
+    finalize the session.
     """
     if state.continuous_survey_mode and state.survey_run_liveness.exhausted:
-        return {"next_node": "finalize", "proposed_action": None}
+        return {
+            "next_node": "perceive",
+            "proposed_action": None,
+            "survey_run_liveness": _continuous_run_liveness(
+                state.survey_run_liveness, now=time.time()
+            ),
+        }
     if state.continuous_survey_mode and state.survey_liveness.survey_attempt_id:
         from agent_first_browse.survey.liveness import SurveyLivenessController
 
@@ -2097,17 +2406,20 @@ async def rollback_node(state: BrainState) -> dict:
     }
 
     if int(state.survey_hold_count or 0) >= 2:
-        # A deterministic survey hold is not a reason to restart the same
-        # model/vision/gate cycle. Mark the attempt exhausted; the next worker
-        # decision takes the bounded abandon-survey boundary fast path.
+        # The cheap DOM re-render tactic is exhausted, not the survey. Escalate
+        # to fresh visual/model diagnosis while retaining the authoritative
+        # attempt budgets; do not manufacture an abandon boundary here.
         updates.update({
             "survey_gate_exhausted": True,
-            "force_vision": False,
-            "correction_context": "SURVEY_GATE_EXHAUSTED: abandon the current survey attempt or terminate.",
-            "tried_tactics": list(state.tried_tactics or []) + ["survey_gate_abandon"],
+            "force_vision": True,
+            "correction_context": (
+                "SURVEY_GATE_TACTIC_EXHAUSTED: the native-control wait did not resolve "
+                "the page. Inspect the fresh visual/DOM state and try a different "
+                "grounded interaction; survey abandonment is not authorized."
+            ),
+            "tried_tactics": list(state.tried_tactics or []) + ["survey_gate_visual_recovery"],
         })
-        logger.warning("↩️ Rollback changed tactic: SURVEY_GATE_EXHAUSTED → bounded survey boundary")
-        return updates
+        logger.warning("↩️ Rollback changed tactic: survey DOM hold → visual/model recovery")
 
     ladder_exhausted = (
         RESTRATEGIZE_TACTIC in state.tried_tactics
@@ -2169,7 +2481,13 @@ async def recovery_node(state: BrainState) -> dict:
     """Recovery after too many errors — reset counters and continue."""
     logger.warning("🔧 Recovery node: resetting error state after %d errors", state.error_count)
     if state.continuous_survey_mode and state.survey_run_liveness.exhausted:
-        return {"next_node": "finalize", "proposed_action": None}
+        return {
+            "next_node": "perceive",
+            "proposed_action": None,
+            "survey_run_liveness": _continuous_run_liveness(
+                state.survey_run_liveness, now=time.time()
+            ),
+        }
     if state.continuous_survey_mode and state.survey_liveness.survey_attempt_id:
         from agent_first_browse.survey.liveness import SurveyLivenessController
 
@@ -2236,8 +2554,18 @@ async def finalize_node(state: BrainState) -> dict:
         except Exception as e:
             logger.debug("Final outcome audit failed (non-fatal): %s", e)
 
-    # Record in SkillMemory
-    if _SKILL_MEM and state.history:
+    # SkillMemory is useful for ordinary finite tasks, but replaying a prior
+    # survey run can anchor the next run to stale provider/page assumptions.
+    # Continuous surveys start with malleable cognition by default; durable
+    # audit telemetry below remains available without steering decisions.
+    try:
+        from agent_first_browse.survey.context import survey_persisted_cognition_enabled
+        allow_persisted_survey_cognition = survey_persisted_cognition_enabled()
+    except Exception:
+        allow_persisted_survey_cognition = False
+    if _SKILL_MEM and state.history and (
+        not state.continuous_survey_mode or allow_persisted_survey_cognition
+    ):
         try:
             _SKILL_MEM.record_workflow(
                 objective=state.objective,
@@ -2248,6 +2576,8 @@ async def finalize_node(state: BrainState) -> dict:
             logger.info("📝 Workflow recorded in SkillMemory (success=%s)", mission_success)
         except Exception as e:
             logger.warning("SkillMemory record failed: %s", e)
+    elif _SKILL_MEM and state.continuous_survey_mode:
+        logger.info("🧼 Fresh survey cognition: continuous run not recorded in SkillMemory")
 
     # Record in CampaignMemory
     try:
@@ -2382,7 +2712,7 @@ def build_brain_graph() -> StateGraph:
     def commit_router(state: BrainState) -> str:
         if state.continuous_survey_mode:
             if state.survey_run_liveness.exhausted:
-                return "finalize"
+                return "perceive"
             return "perceive"
         if state.mission_success:
             return "finalize"
@@ -2406,7 +2736,7 @@ def build_brain_graph() -> StateGraph:
         "finalize": "finalize",
     })
 
-    # ── Recovery → perceive or the bounded survey fallback ──
+    # ── Recovery → perceive or the bounded attempt fallback ──
     g.add_conditional_edges("recovery", lambda s: s.next_node or "perceive", {
         "perceive": "perceive",
         "survey_fallback": "survey_fallback",

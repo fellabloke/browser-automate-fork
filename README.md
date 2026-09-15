@@ -268,38 +268,74 @@ Set `SURVEY_CONTINUOUS_MODE=false` to restore one-task behavior, or say
 `CONTINUOUS_GRAPH_RECURSION_LIMIT` is a high transition safety ceiling; it does
 not control provider usage or API spend.
 
-The ordered `SURVEY_PROVIDER_URLS` loop starts with Qmee by default. A provider
+The ordered `SURVEY_PROVIDER_URLS` loop starts with SurveyStreak by default. A provider
 is rotated after `SURVEY_PROVIDER_ENTRY_STEP_LIMIT` committed browser actions or
 `SURVEY_PROVIDER_ENTRY_TIMEOUT_SECONDS` elapsed seconds if no survey answer has
 passed Overwatch verification. Once inside a survey, the legacy unchanged-page
 timeout remains an additional guard based on canonical route, normalized
 question, and meaningful form state. Volatile tracking-query values do not
 count as progress, while filling another field or matrix row does. Screen-outs,
-load failures, confirmed timeouts, and authoritative liveness exhaustion close
+load failures, confirmed timeouts, and attempt-level liveness exhaustion close
 the survey target, restore the provider dashboard, and reset cycle-local
 context before selecting the next eligible reward-per-minute offer.
 
 An authoritative liveness controller also bounds every logical survey attempt.
 The normal defaults are six no-progress decisions and 60 seconds in one logical
 state; independent hard breakers fire after eight decisions or 90 seconds
-without verified progress. Per-state text/correction/vision budgets are 2/1/1
-with three total model calls, recovery is limited to two attempts, and rollback
-to one. Only an Overwatch-verified question/stage transition or terminal outcome
+without verified progress. Per-state text/correction/vision budgets are 2/2/2
+with six total model calls, recovery is limited to two attempts, and rollback
+to three. A repeated action or layout must survive four decision cycles before
+it can become loop-exhaustion evidence; dwell and hard wall-clock breakers
+cannot pre-empt that deliberation floor. Two unchanged native-control settling
+holds escalate to fresh model/vision diagnosis rather than provider
+abandonment. Only an Overwatch-verified
+question/stage transition or terminal outcome
 resets these budgets. Exhaustion returns through Overwatch to the provider,
 suppresses the failed provider-scoped offer, and selects another eligible card.
-The `SURVEY_RUN_*` limits terminate repeated nonproductive survey cycles.
-If a provider redirects to an unauthenticated login form, the agent rotates to
-a differently hosted configured provider or terminates with a
-`PROVIDER_AUTHENTICATION_REQUIRED` diagnostic when no alternative exists. It
-does not refresh the protected dashboard. Use `agent-browse login` to sign in
-once with the persistent browser profile before rerunning that provider.
+Dashboard cards are fingerprinted from the current grounded selector evidence
+before execution. If Overwatch verifies that a card click had no effect, that
+fingerprint is quarantined immediately and the deterministic selector can try
+another card on the same provider without first abandoning the dashboard. A
+verified DOM-changing click is treated as entry still settling, receives the
+long navigation readiness window, and is not labelled as a failed offer. Passive
+dashboard snapshots never count as failed navigation. Blank partner pages need
+three observations and at least 30 seconds before `load_failed`. A successful
+handoff keeps the same survey-attempt identity instead of creating a second
+attempt at commit.
+The `SURVEY_RUN_*` values are rolling anti-hot-loop windows in continuous
+mode. When one trips, the agent records diagnostics, preserves failed-offer
+history, resets the accounting window, and continues through recovery/provider
+rotation; they do not terminate the continuous session. Continuous mode ends
+only when you cancel it (normally with Ctrl+C) or an unrecoverable safety
+boundary prevents browser effects. If a provider redirects to an
+unauthenticated login form, the agent rotates to a differently hosted
+configured provider and continues eligible work; it does not refresh the
+protected dashboard. Use `agent-browse login` to sign in once with the
+persistent browser profile before rerunning that provider.
+
+Provider history is conservative: repeated abandonment or repeated failure
+before survey entry does not make a provider disproportionately attractive.
+Verified entry and screen-out evidence are tracked separately from dashboard
+failure. Explicit instructions naming a configured provider by brand (for
+example, “navigate to SurveyStreak”) override learned provider ranking. On
+visually rendered survey
+questions, the bounded coordinate safety check is treated as a correction
+consult, allowing the first grounded answer to be dispatched without consuming
+the entire question budget beforehand. The default provider pool excludes
+Qmee; Qmee-specific helpers remain available only for explicit legacy
+configurations.
 
 Routine survey perception is event-driven: true navigations retain the generous
 load ceiling, while same-page answers use `SURVEY_SAME_PAGE_SETTLE_MS`. Simple
 pages may execute a guarded local action transaction (including automatic Next),
 re-snapshotting and re-validating before every follow-up. Exact page recipes are
 replayed only after two strictly verified question transitions and are stored in the git-ignored
-`persistence/survey_recipes.db` database.
+`persistence/survey_recipes.db` database. For a fresh continuous run, prior-run
+SkillMemory, recipes, and provider outcome preferences are ignored by default so
+stale failures cannot trap the agent; enable the explicit
+`SURVEY_PERSISTED_COGNITION_ENABLED=true` setting only after evaluating that
+memory against the current provider pages. Audit logs and checkpoints remain
+available for diagnosis but are not injected into new decision prompts.
 
 Long sessions use a bounded context lifecycle:
 

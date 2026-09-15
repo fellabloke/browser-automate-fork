@@ -8,6 +8,8 @@ from agent_first_browse.survey.context import (
     prepare_survey_transaction,
     sparse_survey_dom,
     survey_action_attempt_key,
+    survey_dashboard_failure_count,
+    survey_empty_page_failure_ready,
     survey_failure_fingerprint,
     survey_gate_violation,
     survey_ineffective_action_violation,
@@ -101,6 +103,60 @@ def test_wait_mode_reserves_long_wait_for_real_navigation():
     assert survey_perception_wait_mode(
         {**base, "action_outcome": "→ OK (navigated)"}, "https://survey.test/q"
     ) == "navigation"
+    assert survey_perception_wait_mode(
+        {
+            **base,
+            "history": [{
+                "verb": "click",
+                "answer_basis": "reward_per_minute",
+                "outcome": "→ OK (DOM changed)",
+            }],
+        },
+        "https://survey.test/q",
+    ) == "navigation"
+
+
+def test_dashboard_stall_counts_failed_offer_actions_not_visible_offer_snapshots():
+    dashboard = "https://panel.test/dashboard"
+    history = [
+        {"step": 1, "verb": "scroll", "outcome": "→ OK", "pre_url": dashboard},
+        {
+            "step": 2,
+            "verb": "click",
+            "answer_basis": "reward_per_minute",
+            "outcome": "→ OK (DOM changed)",
+            "pre_url": dashboard,
+        },
+        {
+            "step": 3,
+            "verb": "click",
+            "answer_basis": "reward_per_minute",
+            "outcome": "→ FAILED [no_effect]",
+            "pre_url": dashboard,
+        },
+    ]
+
+    assert survey_dashboard_failure_count(history, dashboard) == 1
+    assert survey_dashboard_failure_count([], dashboard) == 0
+    recovered = [
+        *history,
+        {
+            "step": 4,
+            "verb": "click",
+            "answer_basis": "page_navigation",
+            "outcome": "→ OK (DOM changed)",
+            "pre_url": dashboard,
+        },
+    ]
+    assert survey_dashboard_failure_count(recovered, dashboard) == 0
+
+
+def test_blank_loading_page_needs_repeated_evidence_and_wall_clock_grace(monkeypatch):
+    monkeypatch.setenv("SURVEY_LOAD_FAILURE_GRACE_SECONDS", "30")
+
+    assert not survey_empty_page_failure_ready(streak=1, since=100.0, now=200.0)
+    assert not survey_empty_page_failure_ready(streak=3, since=100.0, now=129.9)
+    assert survey_empty_page_failure_ready(streak=3, since=100.0, now=130.0)
 
 
 def test_sparse_question_is_detected_when_only_next_survives_ranking():
@@ -133,6 +189,17 @@ def test_sparse_question_uses_bounded_wait_without_model_or_vision():
                                 "survey_hold_count": first["hold_count"]}, set())
     assert second["hold_count"] == 2
     assert second["verb"] == "wait"
+
+    # Two unchanged perceptions exhaust only this cheap DOM-settling tactic.
+    # They must expose the state to model/vision recovery, not authorize survey
+    # abandonment or restart the same deterministic hold forever.
+    escalated = _survey_fast_path({
+        **state,
+        "survey_hold_identity": second["held_action_identity"],
+        "survey_hold_count": second["hold_count"],
+        "survey_gate_exhausted": True,
+    }, set())
+    assert escalated is None
 
 
 def test_recovered_native_control_is_not_sparse():
