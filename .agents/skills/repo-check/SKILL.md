@@ -14,12 +14,17 @@ Read `AGENTS.md` testing rules first. Read the relevant `ARCHITECTURE.md` sectio
 Inspect the working tree without modifying it:
 
 ```bash
-git status --short
+git status --short --branch
 git diff --stat
 git diff --name-only
 ```
 
 Distinguish pre-existing changes from changes made for the current task. Never discard unrelated user work.
+
+For feature reviews, compare against `origin/development`. For a release from
+`development`, compare against `origin/main`. Use `git diff --check <base>...HEAD`
+and review the committed diff separately from working tree changes. If the
+base is unavailable, report the missing comparison.
 
 ## 2. Classify the change
 
