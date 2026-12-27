@@ -148,6 +148,13 @@ Use standard library or existing dependencies for tooling. Do not add
 production dependencies without a concrete need. Keep documentation truthful
 about the current runtime.
 
+## Branch workflow
+
+Use `development` for ongoing work and as the base for feature branches.
+Target `development` for feature reviews and `main` for releases from
+`development`. Keep `base_refac` as a historical reference. Check the active
+branch before editing and report a mismatch without switching automatically.
+
 ## Git safety
 
 Preserve user work. Before editing, inspect `git status --short` and do not
